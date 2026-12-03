@@ -32,13 +32,17 @@ catalog models (GGUF), and serves real inference through an embedded
 
 ## Prerequisites
 
-- **Linux x86_64** with a supported GPU:
-  - NVIDIA — CUDA drivers + `nvidia-smi` available on `$PATH`.
-  - AMD — ROCm runtime available (detection via `rocminfo`).
+- **Linux x86_64**. The packaged build uses **Vulkan**, so it runs on NVIDIA,
+  AMD and Intel GPUs with a Vulkan driver (`vulkaninfo --summary` should list
+  your GPU). Install `mesa-vulkan-drivers` for AMD/Intel, or the NVIDIA driver.
+  Without a GPU it falls back to the CPU.
+  - NVIDIA metrics come from `nvidia-smi`; AMD and Intel metrics come from
+    `/sys/class/drm`.
 - Network egress to the Fleet Manager on port 443 (WSS).
-- To build from source: Rust toolchain (<https://rustup.rs>), plus **cmake**
-  and a C/C++ toolchain (`build-essential`) — the `llama-cpp-2` crate compiles
-  llama.cpp from source during the build.
+- To build from source: Rust toolchain (<https://rustup.rs>), plus **cmake**,
+  `clang` and a C/C++ toolchain (`build-essential`). The `llama-cpp-2` crate
+  compiles llama.cpp during the build. The Vulkan feature also needs
+  `libvulkan-dev glslc spirv-headers`.
 
 ## 1. Install
 
@@ -58,9 +62,20 @@ systemd unit `jw-swarm-node.service` (see [service file](packaging/debian/jw-swa
 ```sh
 git clone https://github.com/jwraats/JW-Swarm.git
 cd JW-Swarm/jw-swarm-nodes/linux
-cargo build --release
+cargo build --release --features vulkan   # same as the .deb
 # binary: target/release/jw-swarm-node
 ```
+
+Other GPU backends (pick one):
+
+| Feature   | Needs                                 | Use for                         |
+| --------- | ------------------------------------- | ------------------------------- |
+| `vulkan`  | Vulkan SDK headers, `glslc`           | Any GPU (default for packages)  |
+| `cuda`    | CUDA toolkit (`nvcc`)                 | Best speed on NVIDIA            |
+| `rocm`    | ROCm / HIP SDK                        | Best speed on AMD               |
+| _(none)_  | nothing extra                         | CPU only                        |
+
+To package your own build as a `.deb`: `cargo deb -- --features cuda`.
 
 ## 2. Configure mTLS Certificates
 
@@ -120,7 +135,8 @@ On first run, if the config file doesn't exist, the node auto-generates it:
 
 - Unique `node_id` (UUID v4)
 - Default `node_cert` / `ca_cert` paths (`/etc/jw-swarm-node/`)
-- Default limits: `gpu_power_pct = 100`, `memory_limit_mb = 24000`
+- Default limits: `gpu_power_pct = 100`, `memory_limit_mb = 24000`,
+  `max_context = 8192`, all layers on the GPU
 - Empty `selected_models` (= download all catalog models for this GPU vendor)
 - `fleet_url` from `JW_FLEET_URL` env var (default: `wss://localhost/node/connect`)
 
@@ -149,11 +165,34 @@ In the config `[selected_models]` list:
 
 Each model is downloaded from the vendor-specific `download_url`, verified by `sha256`, and stored in the model data directory.
 
-### Schedule (stub)
+If the config file exists but cannot be parsed, the node exits with an error
+instead of overwriting it.
 
-The `schedule.awake_from` / `awake_until` fields (HH:MM format) are parsed but
-**not yet enforced**. The node currently always reports `schedule_state = awake`.
-Sleep window enforcement is future work.
+### Limits
+
+```toml
+[limits]
+gpu_power_pct = 100     # 1-100: lower values pace token generation to use less GPU
+memory_limit_mb = 24000 # largest model (file size) the node will load
+# gpu_layers = 20       # layers to offload; omit for all, 0 for CPU only
+max_context = 8192      # context window per request, capped by the model
+```
+
+A bigger `max_context` needs more memory for the KV cache. A prompt that does
+not fit the context fails with an error; a reply that runs out of room stops
+with `finish_reason = "length"`.
+
+### Schedule
+
+```toml
+[schedule]
+awake_from = "08:00"   # local time, HH:MM
+awake_until = "23:00"  # may wrap past midnight, e.g. 22:00 to 06:00
+```
+
+Empty values mean always awake. When the window closes the node reports
+`draining`, finishes the requests it is serving, then reports `asleep` and gets
+no new work until the window opens again.
 
 ## 4. Run the Node
 
@@ -194,11 +233,12 @@ RUST_LOG=debug \
 
 ## 5. Verify
 
-1. **Node starts** — look for "queued Register" in the logs.
+1. **Node starts** — look for "queued Register" in the logs, and for the
+   llama.cpp device list (e.g. `Vulkan0`) that shows the GPU was found.
 2. **mTLS tunnel connects** — look for "tunnel connected".
 3. **Catalog received** — look for "+N models" (N catalog entries).
 4. **Models downloaded** — look for "dl <alias> <size> bytes" followed by "<alias> verified".
-5. **Heartbeats flowing** — periodic nvidia-smi/rocminfo metrics sent every 30s.
+5. **Heartbeats flowing** — GPU metrics sent every 30s.
 6. **Fleet Manager sees you** — in the FM logs, look for "node <id> registered".
 7. **Ready models reported** — FM logs show the node's ready model list.
 
@@ -206,10 +246,10 @@ On the server, verify:
 
 ```sh
 # Does the Fleet Manager see the node?
-curl -s http://127.0.0.1:8080/admin/nodes | jq .
+curl -s -H "Authorization: Bearer $JW_ADMIN_TOKEN" http://127.0.0.1:8080/admin/nodes | jq .
 
 # Leaderboard (empty until requests served)
-curl -s http://127.0.0.1:8080/admin/leaderboard | jq .
+curl -s -H "Authorization: Bearer $JW_ADMIN_TOKEN" http://127.0.0.1:8080/admin/leaderboard | jq .
 ```
 
 ## 6. Lifecycle
@@ -225,19 +265,15 @@ curl -s http://127.0.0.1:8080/admin/leaderboard | jq .
 8. Reconnect  → on close/error: backoff → reconnect → re-register
 ```
 
-## 7. Backend (stub)
+## 7. Backend
 
-The current backend implementation **simulates** inference. Replace this with
-a real inference engine (vLLM, llama.cpp) to produce real tokens.
+The node runs llama.cpp in-process through the `llama-cpp-2` crate:
 
-**Current behavior:**
-- Sends 8 fixed tokens: `Hello`, `,`, ` `, `simulated`, ` `, `response`, `.`, ` `
-- Estimates `prompt_tokens` from the dispatched message content (÷4)
-- Reports `total_tokens = prompt_tokens + completion_tokens`
-
-**Integration point:** `BackendManager.dispatch()` in
-[src/backend.rs](src/backend.rs) — replace this method to spawn a real
-inference backend and stream actual tokens.
+- One model is loaded at a time; the node swaps models on demand.
+- Prompts are rendered with the chat template stored in the GGUF.
+- Sampling honours `temperature`, `top_p`, `max_tokens` and `stop`.
+- Several requests can be served at once (one context each).
+- `gpu_power_pct` below 100 adds a pause between tokens so the GPU stays partly idle.
 
 ## 8. Troubleshooting
 
@@ -253,13 +289,16 @@ inference backend and stream actual tokens.
 | "no certs in ca.crt"          | CA file is empty or wrong format               | Re-issue from the Fleet Manager operator |
 | Node not seen by FM           | TLS cert mismatch (node cert not trusted)      | Verify node cert was signed by FM's CA   |
 | Nothing in logs               | Log level too restrictive                      | Set `RUST_LOG=debug`                     |
+| Slow, no GPU device in logs   | No Vulkan driver, or a CPU-only build          | Check `vulkaninfo --summary`; use the `.deb` or `--features vulkan` |
+| Model never becomes ready     | Model file bigger than `memory_limit_mb`       | Raise the limit or pick a smaller model  |
+| "invalid config" at start     | Typo in `config.toml`                          | Fix the file; the node won't overwrite it |
 
 ```sh
 # Debug output
 RUST_LOG=debug ./target/release/jw-swarm-node
 
-# Check if nvidia-smi works (for metrics collection)
-nvidia-smi
+# Check the GPU is visible to Vulkan
+vulkaninfo --summary
 
 # Check node config
 cat ~/.config/jw-swarm-node/config.toml
@@ -280,5 +319,4 @@ rm -rf ~/.config/jw-swarm-node/ ~/.local/share/jw-swarm-node/
 ```sh
 rm -f ~/bin/jw-swarm-node
 rm -rf ~/.config/jw-swarm-node/ ~/.local/share/jw-swarm-node/
-``` [SETUP](../../jw-swarm-fleet-manager/SETUP.md) for
-certificate generation.
+```
