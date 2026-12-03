@@ -3,26 +3,55 @@ using JwSwarmNode.Core.Proto;
 
 namespace JwSwarmNode.Core.Gpu;
 
-/// <summary>Detects the local GPU vendor and name, mirroring the Linux node.</summary>
+/// <summary>
+/// Detects the local GPU vendor and name: <c>nvidia-smi</c> first, then the
+/// display adapters Windows reports. Discrete NVIDIA/AMD cards win over Intel.
+/// </summary>
 public static class GpuDetect
 {
-    public static string Vendor()
+    private static (string Vendor, string Name)? _cached;
+
+    public static string Vendor() => Detect().Vendor;
+
+    public static string Name(string vendor) => Detect().Name;
+
+    public static (string Vendor, string Name) Detect()
     {
-        if (TryRun("nvidia-smi", "-L", out _)) return GpuVendor.Nvidia;
-        if (TryRun("rocminfo", "", out _)) return GpuVendor.Amd;
-        // Default to NVIDIA, matching the other nodes' optimistic default.
-        return GpuVendor.Nvidia;
+        if (_cached is { } c) return c;
+        (string, string) result;
+        if (TryRun("nvidia-smi", "--query-gpu=name --format=csv,noheader,nounits", out var smi)
+            && smi.Split('\n').FirstOrDefault()?.Trim() is { Length: > 0 } nvName)
+        {
+            result = (GpuVendor.Nvidia, nvName);
+        }
+        else
+        {
+            TryRun("powershell",
+                "-NoProfile -NonInteractive -Command \"Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }\"",
+                out var adapters);
+            // No recognised GPU: register as NVIDIA so the node still gets the
+            // GGUF catalog variants; llama.cpp then runs on the CPU.
+            result = FromAdapterNames(adapters.Split('\n')) ?? (GpuVendor.Nvidia, "CPU");
+        }
+        _cached = result;
+        return result;
     }
 
-    public static string Name(string vendor)
+    /// <summary>Picks the best adapter from Win32_VideoController names.</summary>
+    internal static (string Vendor, string Name)? FromAdapterNames(IEnumerable<string> names)
     {
-        if (vendor == GpuVendor.Nvidia &&
-            TryRun("nvidia-smi", "--query-gpu=name --format=csv,noheader,nounits", out var outp))
+        var list = names.Select(n => n.Trim()).Where(n => n.Length > 0).ToList();
+        foreach (var (vendor, keys) in new[]
+                 {
+                     (GpuVendor.Nvidia, new[] { "NVIDIA" }),
+                     (GpuVendor.Amd, new[] { "AMD", "Radeon" }),
+                     (GpuVendor.Intel, new[] { "Intel" }),
+                 })
         {
-            var first = outp.Split('\n').FirstOrDefault()?.Trim();
-            if (!string.IsNullOrWhiteSpace(first)) return first;
+            var match = list.FirstOrDefault(n => keys.Any(k => n.Contains(k, StringComparison.OrdinalIgnoreCase)));
+            if (match is not null) return (vendor, match);
         }
-        return vendor == GpuVendor.Nvidia ? "NVIDIA GPU" : "GPU";
+        return null;
     }
 
     internal static bool TryRun(string file, string args, out string output)

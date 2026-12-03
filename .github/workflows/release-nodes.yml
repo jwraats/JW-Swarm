@@ -95,8 +95,12 @@ jobs:
 
   # -------------------------------------------------------------- Windows ----
   windows:
-    name: Windows node (.msi)
+    name: Windows node (.msi, ${{ matrix.gpu }})
     runs-on: windows-latest
+    strategy:
+      matrix:
+        # Vulkan: any GPU vendor (default download). Cuda12: NVIDIA, needs the CUDA 12 runtime.
+        gpu: [Vulkan, Cuda12]
     defaults:
       run:
         working-directory: jw-swarm-nodes/windows
@@ -108,11 +112,11 @@ jobs:
           dotnet-version: "10.0.x"
       - name: Build .msi
         shell: pwsh
-        run: ./packaging/build-msi.ps1 -Version $env:VERSION
+        run: ./packaging/build-msi.ps1 -Version $env:VERSION -GpuBackend ${{ matrix.gpu }}
       - name: Upload Windows package
         uses: actions/upload-artifact@v7
         with:
-          name: jw-swarm-node-windows
+          name: jw-swarm-node-windows-${{ matrix.gpu }}
           path: jw-swarm-nodes/windows/packaging/bin/**/*.msi
           if-no-files-found: error
 

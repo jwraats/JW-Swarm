@@ -17,7 +17,11 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     # Accepts a git tag such as "nodes-v0.2.0" as well as "0.2.0".
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.1.0",
+    # llama.cpp GPU backend bundled with the app: Vulkan (default, any GPU
+    # vendor) or Cuda12 (NVIDIA; needs the CUDA 12 runtime installed).
+    [ValidateSet("Vulkan", "Cuda12")]
+    [string]$GpuBackend = "Vulkan"
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,7 +40,7 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "command failed with exit code $LASTEXITCODE" }
 }
 
-Write-Host "==> Publishing tray app ($Configuration / $Runtime / $Version)"
+Write-Host "==> Publishing tray app ($Configuration / $Runtime / $Version / $GpuBackend)"
 if (Test-Path $publishDir) { Remove-Item -Recurse -Force $publishDir }
 Invoke-Checked {
     dotnet publish $appProject `
@@ -45,6 +49,7 @@ Invoke-Checked {
         --self-contained true `
         -p:PublishSingleFile=false `
         -p:Version=$Version `
+        -p:LlamaGpuBackend=$GpuBackend `
         -o $publishDir
 }
 
@@ -59,6 +64,7 @@ Invoke-Checked {
 
 $msi = Get-ChildItem -Path (Join-Path $PSScriptRoot "bin") -Recurse -Filter *.msi | Select-Object -First 1
 if (-not $msi) { throw "no .msi produced" }
-$target = Join-Path $msi.DirectoryName "JwSwarmNode-$Version.msi"
+$suffix = if ($GpuBackend -eq "Vulkan") { "" } else { "-" + $GpuBackend.ToLowerInvariant() }
+$target = Join-Path $msi.DirectoryName "JwSwarmNode-$Version$suffix.msi"
 Move-Item -Force $msi.FullName $target
 Write-Host "==> Done: $target"

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Net.Security;
 using System.Net.WebSockets;
@@ -277,13 +278,19 @@ public sealed class TunnelClient : IAsyncDisposable
     {
         if (errors == SslPolicyErrors.None) return true;
         if (caCert is null || cert is null) return false;
+        // The pinned CA only replaces the trust anchor: the hostname must
+        // still match, or any certificate from that CA would be accepted.
+        if (errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch)
+            || errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable)) return false;
 
         // Validate against the pinned CA as a custom trust anchor.
-        using var serverCert = new X509Certificate2(cert);
+        using var serverCert = X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
         using var customChain = new X509Chain();
         customChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         customChain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         customChain.ChainPolicy.CustomTrustStore.Add(caCert);
+        // Only server certificates: node client certificates from the same CA must not pass.
+        customChain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
         return customChain.Build(serverCert);
     }
 

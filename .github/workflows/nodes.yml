@@ -97,6 +97,8 @@ jobs:
           dotnet-version: "10.0.x"
       - name: Build
         run: dotnet build -c Release
+      - name: Test
+        run: dotnet test --project tests/JwSwarmNode.Core.Tests -c Release
       - name: Build .msi
         shell: pwsh
         run: ./packaging/build-msi.ps1

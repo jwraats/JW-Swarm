@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
@@ -157,11 +158,15 @@ public static class ConnectionDiagnostics
     {
         if (errors == SslPolicyErrors.None) return true;
         if (cert is null) return false;
-        using var serverCert = new X509Certificate2(cert);
+        if (errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch)
+            || errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable)) return false;
+        using var serverCert = X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.Add(caCert);
+        // Only server certificates: node client certificates from the same CA must not pass.
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
         return chain.Build(serverCert);
     }
 
@@ -173,7 +178,7 @@ public static class ConnectionDiagnostics
     {
         try
         {
-            return new X509Certificate2(cert.Export(X509ContentType.Pkcs12));
+            return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pkcs12), null);
         }
         catch (Exception)
         {

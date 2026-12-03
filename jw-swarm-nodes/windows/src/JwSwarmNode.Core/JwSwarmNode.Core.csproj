@@ -10,9 +10,26 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
+  <!--
+    llama.cpp native backends. LLamaSharp picks the best one at runtime and
+    falls back to the CPU. Vulkan runs on NVIDIA, AMD and Intel GPUs through
+    their drivers and is included by default. Build with
+    -p:LlamaGpuBackend=Cuda12 to add the CUDA 12 backend instead (about 240 MB
+    more, and needs the CUDA 12 runtime on the machine).
+  -->
+  <PropertyGroup>
+    <LlamaGpuBackend Condition="'$(LlamaGpuBackend)' == ''">Vulkan</LlamaGpuBackend>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="LLamaSharp" Version="0.30.0" />
     <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Vulkan.Windows" Version="0.30.0" Condition="'$(LlamaGpuBackend)' == 'Vulkan'" />
+    <PackageReference Include="LLamaSharp.Backend.Cuda12.Windows" Version="0.30.0" Condition="'$(LlamaGpuBackend)' == 'Cuda12'" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="JwSwarmNode.Core.Tests" />
   </ItemGroup>
 
 </Project>

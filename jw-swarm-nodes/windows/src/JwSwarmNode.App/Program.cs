@@ -16,7 +16,17 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        var config = NodeConfig.Load();
+        NodeConfig config;
+        try
+        {
+            config = NodeConfig.Load();
+        }
+        catch (InvalidDataException ex)
+        {
+            MessageBox.Show(ex.Message + "\n\nFix or remove the file and start JW Swarm Node again.",
+                "JW Swarm Node", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
         using var context = new TrayApplicationContext(config);
         System.Windows.Forms.Application.Run(context);
         return 0;
