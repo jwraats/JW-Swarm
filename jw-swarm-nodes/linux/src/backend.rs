@@ -14,8 +14,8 @@ use std::time::Instant;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -196,7 +196,7 @@ fn model_file(dir: &Path) -> Option<PathBuf> {
 fn file_size_mb(file: &Path) -> Option<u64> {
     std::fs::metadata(file)
         .ok()
-        .map(|m| (m.len() + 1024 * 1024 - 1) / (1024 * 1024))
+        .map(|m| m.len().div_ceil(1024 * 1024))
         .map(|mb| mb.max(1))
 }
 
@@ -275,7 +275,10 @@ fn trim_loaded_to_budget(
         let Some(id) = candidate else { return };
         loaded.remove(&id);
         shared.lock().unwrap().loaded_order.retain(|x| x != &id);
-        info!("unloaded {} due to resident memory budget {}MB", id, memory_limit_mb);
+        info!(
+            "unloaded {} due to resident memory budget {}MB",
+            id, memory_limit_mb
+        );
     }
 }
 
@@ -304,8 +307,8 @@ fn generate(
 
     // Ensure the model is resident, evicting older models to fit the budget.
     if !loaded.contains_key(model_id) {
-        let file = model_file(&dir)
-            .ok_or_else(|| anyhow::anyhow!("Model file missing for {model_id}"))?;
+        let file =
+            model_file(&dir).ok_or_else(|| anyhow::anyhow!("Model file missing for {model_id}"))?;
         let size_mb = file_size_mb(&file)
             .ok_or_else(|| anyhow::anyhow!("Model file missing for {model_id}"))?;
         if size_mb > memory_limit_mb {
@@ -361,10 +364,9 @@ fn generate(
 
     let mut sampler = LlamaSampler::greedy();
     let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut n_cur = tokens.len() as i32;
     let mut completion_tokens: u32 = 0;
 
-    for index in 0..max_tokens {
+    for (index, n_cur) in (0..max_tokens).zip(tokens.len() as i32..) {
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
         sampler.accept(token);
         if vocab.is_eog(token) {
@@ -372,7 +374,9 @@ fn generate(
         }
 
         let bytes = vocab.token_to_piece(token, false, None);
-        let cap = decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 4);
+        let cap = decoder
+            .max_utf8_buffer_length(bytes.len())
+            .unwrap_or(bytes.len() * 3 + 4);
         let mut piece = String::with_capacity(cap);
         let _ = decoder.decode_to_string(&bytes, &mut piece, false);
         if !piece.is_empty() {
@@ -389,7 +393,6 @@ fn generate(
 
         batch.clear();
         batch.add(token, n_cur, &[0], true)?;
-        n_cur += 1;
         ctx.decode(&mut batch)
             .map_err(|e| anyhow::anyhow!("Decoding failed: {e}"))?;
     }
@@ -435,10 +438,10 @@ fn generate(
 fn extract_prompt(payload: &serde_json::Value) -> String {
     if let Some(messages) = payload.get("messages").and_then(|m| m.as_array()) {
         for msg in messages.iter().rev() {
-            if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-                if !content.is_empty() {
-                    return content.to_string();
-                }
+            if let Some(content) = msg.get("content").and_then(|c| c.as_str())
+                && !content.is_empty()
+            {
+                return content.to_string();
             }
         }
     }
@@ -455,4 +458,66 @@ fn extract_max_tokens(payload: &serde_json::Value) -> usize {
         .and_then(|v| v.as_u64())
         .map(|v| (v as usize).clamp(1, 512))
         .unwrap_or(128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmpdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jw-node-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn model_file_prefers_gguf() {
+        let d = tmpdir();
+        std::fs::write(d.join("sha256"), "x").unwrap();
+        std::fs::write(d.join("weights.bin"), "x").unwrap();
+        std::fs::write(d.join("Model.GGUF"), "x").unwrap();
+        assert_eq!(model_file(&d), Some(d.join("Model.GGUF")));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn model_file_falls_back_to_weights_bin_and_ignores_marker() {
+        let d = tmpdir();
+        std::fs::write(d.join("sha256"), "x").unwrap();
+        assert_eq!(model_file(&d), None);
+        std::fs::write(d.join("weights.bin"), "x").unwrap();
+        assert_eq!(model_file(&d), Some(d.join("weights.bin")));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn file_size_rounds_up_to_whole_mb() {
+        let d = tmpdir();
+        let f = d.join("f");
+        std::fs::write(&f, vec![0u8; 10]).unwrap();
+        assert_eq!(file_size_mb(&f), Some(1));
+        std::fs::write(&f, vec![0u8; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(file_size_mb(&f), Some(2));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn prompt_is_last_non_empty_message() {
+        let p = json!({ "messages": [
+            { "role": "user", "content": "first" },
+            { "role": "assistant", "content": "" },
+        ]});
+        assert_eq!(extract_prompt(&p), "first");
+        assert_eq!(extract_prompt(&json!({ "prompt": "raw" })), "raw");
+        assert_eq!(extract_prompt(&json!({})), "");
+    }
+
+    #[test]
+    fn max_tokens_is_clamped() {
+        assert_eq!(extract_max_tokens(&json!({})), 128);
+        assert_eq!(extract_max_tokens(&json!({ "max_tokens": 0 })), 1);
+        assert_eq!(extract_max_tokens(&json!({ "max_tokens": 64 })), 64);
+        assert_eq!(extract_max_tokens(&json!({ "max_tokens": 100000 })), 512);
+    }
 }

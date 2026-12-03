@@ -1,18 +1,21 @@
+use chrono::Timelike;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use chrono::Timelike;
 use tracing::{info, warn};
 
+mod backend;
 mod config;
+mod enroll;
+mod metrics;
+mod models;
 mod proto;
 mod tunnel;
-mod backend;
-mod enroll;
-mod models;
-mod metrics;
 
-use proto::{Backend, GpuInfo, GpuVendor, Heartbeat, Message, ModelStatus, OsKind, OwnerLimits, Register, ScheduleState, ScheduleStateValue};
+use proto::{
+    Backend, GpuInfo, GpuVendor, Heartbeat, Message, ModelStatus, OsKind, OwnerLimits, Register,
+    ScheduleState, ScheduleStateValue,
+};
 
 struct State {
     config: config::Config,
@@ -48,14 +51,16 @@ async fn main() -> Result<(), anyhow::Error> {
         return Ok(());
     }
 
-    let config = config::Config::load();
+    let config = config::Config::load()?;
     info!(
         "JW Swarm Node v{} (id={})",
         env!("CARGO_PKG_VERSION"),
         config.node_id
     );
 
-    let state = State { config: config.clone() };
+    let state = State {
+        config: config.clone(),
+    };
     let bf = Arc::new(backend::BackendManager::new(config.limits.memory_limit_mb));
     run(state, bf).await;
     Ok(())
@@ -73,7 +78,9 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
     .run_loop();
 
     send_reg(&handle, &state);
-    let _ = handle.outbound.send(Message::CatalogRequest.to_json().unwrap());
+    let _ = handle
+        .outbound
+        .send(Message::CatalogRequest.to_json().unwrap());
 
     let tracker = Arc::new(Mutex::new(DownloadTracker::default()));
     let mut catalog: HashMap<String, proto::CatalogModel> = HashMap::new();
@@ -133,14 +140,18 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
 /// Whether the configured awake window currently applies. Empty or unparsable
 /// bounds mean the node is always awake. Windows may wrap midnight.
 fn is_awake(s: &config::Schedule) -> bool {
+    let now = chrono::Local::now();
+    is_awake_at(s, now.hour() * 60 + now.minute())
+}
+
+/// Pure form of [`is_awake`] for a given minute of the day (0..1440).
+fn is_awake_at(s: &config::Schedule, cur: u32) -> bool {
     let (Some(from), Some(until)) = (parse_hhmm(&s.awake_from), parse_hhmm(&s.awake_until)) else {
         return true;
     };
     if from == until {
         return true;
     }
-    let now = chrono::Local::now();
-    let cur = now.hour() * 60 + now.minute();
     if from < until {
         cur >= from && cur < until
     } else {
@@ -257,8 +268,8 @@ async fn handle_msg(
             }
 
             for m in &cr.models {
-                let selected = s.config.selected_models.is_empty()
-                    || s.config.selected_models.contains(&m.id);
+                let selected =
+                    s.config.selected_models.is_empty() || s.config.selected_models.contains(&m.id);
                 if !selected {
                     continue;
                 }
@@ -324,7 +335,11 @@ async fn handle_msg(
             send_model_status(&h.outbound, &s.config.node_id, bf);
         }
         Message::PromptDispatch(ref pd) => {
-            info!("dispatch {} (loaded={:?})", pd.request_id, bf.loaded_models());
+            info!(
+                "dispatch {} (loaded={:?})",
+                pd.request_id,
+                bf.loaded_models()
+            );
             bf.dispatch(pd, h.outbound.clone());
         }
         Message::Error(ref e) => warn!("srv err {}: {}", e.request_id, e.message),
@@ -356,5 +371,57 @@ fn gpu_name(v: GpuVendor) -> String {
             .unwrap_or_else(|| "Unknown".into())
     } else {
         "GPU".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sched(from: &str, until: &str) -> config::Schedule {
+        config::Schedule {
+            awake_from: from.into(),
+            awake_until: until.into(),
+        }
+    }
+
+    #[test]
+    fn parses_hhmm() {
+        assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm(" 07:30 "), Some(450));
+        assert_eq!(parse_hhmm("23:59"), Some(1439));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("12:60"), None);
+        assert_eq!(parse_hhmm("noon"), None);
+        assert_eq!(parse_hhmm(""), None);
+    }
+
+    #[test]
+    fn empty_or_invalid_schedule_is_always_awake() {
+        for m in [0, 600, 1439] {
+            assert!(is_awake_at(&sched("", ""), m));
+            assert!(is_awake_at(&sched("bad", "07:00"), m));
+            assert!(is_awake_at(&sched("08:00", "08:00"), m));
+        }
+    }
+
+    #[test]
+    fn daytime_window() {
+        let s = sched("09:00", "17:00");
+        assert!(!is_awake_at(&s, 8 * 60 + 59));
+        assert!(is_awake_at(&s, 9 * 60));
+        assert!(is_awake_at(&s, 16 * 60 + 59));
+        assert!(!is_awake_at(&s, 17 * 60));
+    }
+
+    #[test]
+    fn window_wrapping_midnight() {
+        let s = sched("22:00", "07:00");
+        assert!(is_awake_at(&s, 23 * 60));
+        assert!(is_awake_at(&s, 0));
+        assert!(is_awake_at(&s, 6 * 60 + 59));
+        assert!(!is_awake_at(&s, 7 * 60));
+        assert!(!is_awake_at(&s, 12 * 60));
+        assert!(is_awake_at(&s, 22 * 60));
     }
 }

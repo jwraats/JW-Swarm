@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -166,7 +166,7 @@ pub async fn run(args: EnrollArgs) -> anyhow::Result<()> {
     }
 
     if args.write_config {
-        let mut cfg = config::Config::load();
+        let mut cfg = config::Config::load()?;
         cfg.node_id = args.node_id.clone();
         cfg.node_cert = node_pem_path.display().to_string();
         cfg.ca_cert = ca_path.display().to_string();
@@ -220,4 +220,55 @@ fn ensure_parent_exists(path: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn converts_base_url_to_tunnel_url() {
+        assert_eq!(
+            to_wss_connect_url("https://fleet.example.com/"),
+            "wss://fleet.example.com/node/connect"
+        );
+        assert_eq!(
+            to_wss_connect_url("http://localhost:8080"),
+            "ws://localhost:8080/node/connect"
+        );
+        assert_eq!(
+            to_wss_connect_url("wss://x.example"),
+            "wss://x.example/node/connect"
+        );
+    }
+
+    #[test]
+    fn parses_required_args() {
+        let a = parse_args(&args(&[
+            "--base-url",
+            "https://fleet.example.com",
+            "--node-id",
+            "n1",
+            "--token",
+            "t",
+            "--out-dir",
+            "/tmp/x",
+            "--no-write-config",
+        ]))
+        .unwrap();
+        assert_eq!(a.base_url, "https://fleet.example.com");
+        assert_eq!(a.node_id, "n1");
+        assert_eq!(a.token, "t");
+        assert_eq!(a.out_dir, PathBuf::from("/tmp/x"));
+        assert!(!a.write_config);
+    }
+
+    #[test]
+    fn missing_token_is_an_error() {
+        assert!(parse_args(&args(&["--base-url", "https://x", "--node-id", "n1"])).is_err());
+    }
 }
