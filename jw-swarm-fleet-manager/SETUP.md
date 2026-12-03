@@ -78,12 +78,18 @@ The Fleet Manager is configured entirely via environment variables:
 | `JW_CATALOG`  | `config/models.toml` | Path to the model catalog (allowlist).                         |
 | `JW_DB`       | `fleet.db`           | SQLite path for the persistence/earnings store (P2.5).         |
 | `RUST_LOG`    | `info`               | Log level (`error`/`warn`/`info`/`debug`/`trace`).             |
+| `JW_API_KEYS` | _(unset)_            | Comma-separated client API keys for `/v1` (`Authorization: Bearer <key>`). Unset means `/v1` is open. |
+| `JW_API_KEYS_FILE` | _(unset)_       | File with one client API key per line (`#` comments allowed).   |
+| `JW_ADMIN_TOKEN` | _(unset)_         | Bearer token for `/admin/*` and enrollment token management. Unset disables the admin API. Falls back to `JW_ENROLL_ADMIN_TOKEN`. |
+| `JW_NODE_IDENTITY_HEADER` | _(unset)_ | Header with the verified client-cert CN from HAProxy (`X-Node-CN`). When set, a node may only register under that name. |
 
 The optional **bootstrap enrollment** API is configured with its own `JW_ENROLL_*` variables — see [§7](#7-mtls-certificates).
 
+With the Debian package, put these in `/etc/jw-swarm/fleet-manager.env` (template: [deploy/fleet-manager.env.example](../deploy/fleet-manager.env.example)); the unit reads it.
+
 ## 6. Run as a systemd service
 
-Create `/etc/systemd/system/jw-fleet-manager.service`:
+Create `/etc/systemd/system/jw-swarm-fleet-manager.service`:
 
 ```ini
 [Unit]
@@ -119,9 +125,9 @@ Enable and start:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable --now jw-fleet-manager
-sudo systemctl status jw-fleet-manager
-journalctl -u jw-fleet-manager -f          # follow logs
+sudo systemctl enable --now jw-swarm-fleet-manager
+sudo systemctl status jw-swarm-fleet-manager
+journalctl -u jw-swarm-fleet-manager -f          # follow logs
 
 # verify it is up locally
 curl -s http://127.0.0.1:8080/healthz       # -> ok
@@ -166,7 +172,7 @@ Enable it with environment variables on Fleet Manager:
 export JW_ENROLL_ENABLE=true
 export JW_ENROLL_CA_CERT=/etc/jw-swarm/ca/ca.crt
 export JW_ENROLL_CA_KEY=/etc/jw-swarm/ca/ca.key
-export JW_ENROLL_ADMIN_TOKEN='replace-with-strong-random-token'
+export JW_ADMIN_TOKEN='replace-with-strong-random-token'
 
 # Optional tuning
 export JW_ENROLL_TOKEN_TTL_SECONDS=600
@@ -177,7 +183,7 @@ Create one enrollment token for a node:
 
 ```sh
 curl -sS -X POST https://swarm.example.com/bootstrap/tokens \
-  -H "authorization: Bearer $JW_ENROLL_ADMIN_TOKEN" \
+  -H "authorization: Bearer $JW_ADMIN_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"node_id":"node-macbook-01","ttl_seconds":600}'
 ```
@@ -190,7 +196,7 @@ Admin token management endpoints:
 - `GET /admin/enrollment/tokens` lists existing tokens and their `used_at` / `expires_at`.
 - `DELETE /admin/enrollment/tokens/{token_hash}` revokes a token immediately.
 
-All admin enrollment endpoints require `Authorization: Bearer <JW_ENROLL_ADMIN_TOKEN>`.
+All admin endpoints require `Authorization: Bearer <JW_ADMIN_TOKEN>`. The CSR subject must be exactly `CN=<node_id>` of the token.
 
 The **server** TLS certificate (for `swarm.example.com`) is separate from this CA. With Let's Encrypt, build the PEM HAProxy expects:
 
@@ -202,88 +208,26 @@ cat /etc/letsencrypt/live/swarm.example.com/fullchain.pem \
 
 ## 8. HAProxy configuration
 
-Create `/etc/haproxy/haproxy.cfg` (or merge the relevant sections):
-
-```haproxy
-global
-    log /dev/log local0
-    maxconn 4096
-    tune.ssl.default-dh-param 2048
-
-defaults
-    log     global
-    mode    http
-    option  httplog
-    timeout connect 5s
-    timeout client  1h      # long-lived: WebSocket tunnels + SSE streaming
-    timeout server  1h
-    timeout tunnel  1h      # keep node WebSocket tunnels open
-
-frontend jw_swarm
-    bind :443 ssl crt /etc/jw-swarm/server.pem ca-file /etc/jw-swarm/ca/ca.crt verify optional
-    http-request set-header X-Forwarded-Proto https
-
-    # Identify node tunnel traffic by path.
-    acl is_node_path  path_beg /node/
-    # mTLS verification result provided by HAProxy.
-    acl has_client_cert ssl_c_used
-    acl client_cert_ok  ssl_c_verify 0
-
-    # Nodes MUST present a valid client certificate.
-    http-request deny status 403 if is_node_path !has_client_cert
-    http-request deny status 403 if is_node_path has_client_cert !client_cert_ok
-
-    # Pass the verified client CN to the Fleet Manager for logging/identity.
-    http-request set-header X-Node-CN %{+Q}[ssl_c_s_dn(CN)] if is_node_path client_cert_ok
-
-    use_backend fleet_nodes   if is_node_path
-    default_backend fleet_api
-
-# Client (Opencode) OpenAI API + health
-backend fleet_api
-    server fm 127.0.0.1:8080 check
-
-# Inference node WebSocket tunnels
-backend fleet_nodes
-    server fm 127.0.0.1:8080 check
-```
-
-Notes:
-
-- `verify optional` lets normal clients connect without a cert while still capturing one when presented; the `http-request deny` rules then **require** a valid cert for `/node/*` only.
-- `timeout tunnel 1h` (and matching client/server timeouts) keep the persistent node WebSocket and SSE streams alive. Increase if you expect longer idle periods.
-- WebSocket upgrade works transparently in HAProxy `mode http` for 1.1; no extra config needed for `/node/connect`.
-
-Validate and reload:
+Use [deploy/haproxy/haproxy.cfg](../deploy/haproxy/haproxy.cfg). It terminates TLS, requires a valid client certificate on `/node/connect`, passes the certificate CN to the Fleet Manager as `X-Node-CN` (after deleting any client-supplied copy), answers 404 for routes that don't exist, and rate-limits `/bootstrap` and `/v1` per IP.
 
 ```sh
+sudo cp deploy/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg
 sudo haproxy -c -f /etc/haproxy/haproxy.cfg     # check config
 sudo systemctl reload haproxy
 ```
 
+Set `JW_NODE_IDENTITY_HEADER=X-Node-CN` on the Fleet Manager so it enforces that identity.
+
 ## 9. Verify end-to-end
 
 ```sh
-# Health through HAProxy (public)
-curl -s https://swarm.example.com/healthz                 # -> ok
-
-# Client API (empty until a node connects)
-curl -s https://swarm.example.com/v1/models
-
-# Node registry (local/admin use)
-curl -s http://127.0.0.1:8080/admin/nodes
-
-# A node tunnel without a client cert must be rejected
-curl -s -o /dev/null -w "%{http_code}\n" \
-  https://swarm.example.com/node/connect                  # -> 403
-
-# With a node client cert it should upgrade (101) instead of 403
-curl -s -o /dev/null -w "%{http_code}\n" \
-  --cert /etc/jw-swarm/ca/node-macbook-01.pem \
-  https://swarm.example.com/node/connect
+BASE_URL=https://swarm.example.com API_KEY=<client key> ADMIN_TOKEN=<admin token> \
+NODE_PEM=/etc/jw-swarm/ca/node-macbook-01.pem deploy/smoke-test.sh
 ```
 
-Point your inference nodes at `wss://swarm.example.com/node/connect` with their client cert, and Opencode at `https://swarm.example.com/v1` as an OpenAI-compatible base URL.
+See [deploy/README.md](../deploy/README.md) for the full deployment walkthrough, Opencode configuration, and `deploy/e2e/run-local.sh`, which runs the whole chain on one machine.
+
+Point your inference nodes at `wss://swarm.example.com/node/connect` with their client cert, and Opencode at `https://swarm.example.com/v1` as an OpenAI-compatible base URL with one of the API keys.
 
 Catalog note:
 
@@ -292,8 +236,8 @@ Catalog note:
 
 ## 10. Operations
 
-- **Logs**: `journalctl -u jw-fleet-manager -f` and HAProxy logs in `/var/log/haproxy.log`.
-- **Update the catalog**: edit `/etc/jw-swarm/models.toml`, then `sudo systemctl restart jw-fleet-manager`.
-- **Upgrade**: build a new binary, `sudo systemctl stop jw-fleet-manager`, replace `/opt/jw-swarm/bin/jw-swarm-fleet-manager`, `start` again. (With the Debian package: `sudo apt install ./jw-swarm-fleet-manager_<version>_amd64.deb`.)
+- **Logs**: `journalctl -u jw-swarm-fleet-manager -f` and HAProxy logs in `/var/log/haproxy.log`.
+- **Update the catalog**: edit `/etc/jw-swarm/models.toml`, then `sudo systemctl restart jw-swarm-fleet-manager`.
+- **Upgrade**: build a new binary, `sudo systemctl stop jw-swarm-fleet-manager`, replace `/opt/jw-swarm/bin/jw-swarm-fleet-manager`, `start` again. (With the Debian package: `sudo apt install ./jw-swarm-fleet-manager_<version>_amd64.deb`.)
 - **Backup**: persist `/var/lib/jw-swarm/fleet.db` (node identities + earnings ledger).
 - **Rotate node certs**: issue a new client cert from the CA and redistribute; revoke by maintaining a CRL referenced in HAProxy (`crl-file`).
