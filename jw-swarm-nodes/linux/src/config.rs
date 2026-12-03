@@ -26,6 +26,14 @@ pub struct Limits {
     pub gpu_power_pct: u8,
     #[serde(default = "default_mem")]
     pub memory_limit_mb: u64,
+    /// Model layers to offload to the GPU. Unset offloads all of them;
+    /// 0 keeps inference on the CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_layers: Option<u32>,
+    /// Largest context window (tokens) a request may use. Larger windows
+    /// need more memory for the KV cache.
+    #[serde(default = "default_max_context")]
+    pub max_context: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -42,6 +50,9 @@ fn default_power() -> u8 {
 }
 fn default_mem() -> u64 {
     24000
+}
+fn default_max_context() -> u32 {
+    8192
 }
 
 impl Config {
@@ -91,6 +102,8 @@ impl Config {
             limits: Limits {
                 gpu_power_pct: 100,
                 memory_limit_mb: 24000,
+                gpu_layers: None,
+                max_context: default_max_context(),
             },
             schedule: Schedule {
                 awake_from: String::new(),

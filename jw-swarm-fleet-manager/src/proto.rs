@@ -139,6 +139,9 @@ pub struct TokenChunk {
 pub struct Done {
     pub request_id: String,
     pub usage: Usage,
+    /// `stop` or `length`. Optional: older nodes do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

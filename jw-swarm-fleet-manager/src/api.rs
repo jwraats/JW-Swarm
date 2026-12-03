@@ -184,9 +184,9 @@ fn events_for(
         RequestEvent::Chunk(c) => vec![Ok(
             Event::default().data(chunk_json(rid, model, created, &c.delta, None).to_string())
         )],
-        RequestEvent::Done(_) => vec![
+        RequestEvent::Done(d) => vec![
             Ok(Event::default()
-                .data(chunk_json(rid, model, created, "", Some("stop")).to_string())),
+                .data(chunk_json(rid, model, created, "", Some(finish_reason(&d))).to_string())),
             Ok(Event::default().data("[DONE]")),
         ],
         RequestEvent::Error(e) => {
@@ -210,6 +210,7 @@ async fn buffered_response(
     let mut content = String::new();
     let mut usage = json!({ "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 });
     let mut errored: Option<String> = None;
+    let mut finish = "stop".to_string();
 
     while let Some(ev) = event_rx.recv().await {
         match ev {
@@ -220,6 +221,7 @@ async fn buffered_response(
                     "completion_tokens": d.usage.completion_tokens,
                     "total_tokens": d.usage.total_tokens,
                 });
+                finish = finish_reason(&d).to_string();
                 break;
             }
             RequestEvent::Error(e) => {
@@ -244,11 +246,19 @@ async fn buffered_response(
         "choices": [{
             "index": 0,
             "message": { "role": "assistant", "content": content },
-            "finish_reason": "stop",
+            "finish_reason": finish,
         }],
         "usage": usage,
     });
     Json(body).into_response()
+}
+
+/// OpenAI finish reason reported by the node, `stop` when not given.
+fn finish_reason(d: &crate::proto::Done) -> &str {
+    match d.finish_reason.as_deref() {
+        Some("length") => "length",
+        _ => "stop",
+    }
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {

@@ -30,18 +30,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: jw-swarm-nodes/linux
+      - name: Install Vulkan build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc spirv-headers
       - name: Format check
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features vulkan -- -D warnings
       - name: Test
         run: cargo test --all-targets
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --features vulkan
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
       - name: Build .deb
-        run: cargo deb
+        run: cargo deb --features vulkan
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7
         with:

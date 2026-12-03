@@ -132,6 +132,9 @@ pub struct TokenChunk {
 pub struct Done {
     pub request_id: String,
     pub usage: Usage,
+    /// `stop` (end of turn or stop sequence) or `length` (token limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

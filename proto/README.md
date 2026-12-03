@@ -56,5 +56,5 @@ See [`schema.json`](schema.json) for the authoritative definitions. Key payloads
 - **CatalogResponse**: `models` = array of `{ id, display_name, download_url, sha256, size_bytes, context_length, params_billions, backend }`. The `id` is the developer-facing **alias**; the remaining fields are the variant resolved for the receiving node's GPU vendor.
 - **PromptDispatch**: `request_id`, `model`, `payload` (OpenAI chat completion request object).
 - **TokenChunk**: `request_id`, `delta` (string), `index`.
-- **Done**: `request_id`, `usage` = `{ prompt_tokens, completion_tokens, total_tokens }`.
+- **Done**: `request_id`, `usage` = `{ prompt_tokens, completion_tokens, total_tokens }`, optional `finish_reason` (`stop` for end of turn or a stop sequence, `length` when the token limit was reached).
 - **Error**: `request_id`, `message`.

@@ -37,10 +37,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: jw-swarm-nodes/linux
+      - name: Install Vulkan build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc spirv-headers
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
       - name: Build .deb
-        run: cargo deb --deb-version "${VERSION#nodes-v}"
+        run: cargo deb --features vulkan --deb-version "${VERSION#nodes-v}"
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7
         with:

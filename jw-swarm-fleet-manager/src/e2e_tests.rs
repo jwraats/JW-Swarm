@@ -138,7 +138,7 @@ async fn run_fake_node(mut ws: Ws, node_id: &'static str) {
             send(
                 &mut ws,
                 json!({ "type": "Done", "payload": { "request_id": rid,
-                "usage": { "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5 }}}),
+                "usage": { "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5 }, "finish_reason": "length" }}),
             )
             .await;
         }
@@ -274,6 +274,7 @@ async fn full_request_path_with_auth() {
         .unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "Hello");
     assert_eq!(v["usage"]["total_tokens"], 5);
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
 
     // Unknown model -> 503.
     let r = http

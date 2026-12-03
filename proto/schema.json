@@ -222,7 +222,12 @@
       "required": ["request_id", "usage"],
       "properties": {
         "request_id": { "type": "string" },
-        "usage": { "$ref": "#/definitions/Usage" }
+        "usage": { "$ref": "#/definitions/Usage" },
+        "finish_reason": {
+          "type": "string",
+          "enum": ["stop", "length"],
+          "description": "Why generation ended. Optional; treated as \"stop\" when absent."
+        }
       }
     },
     "Error": {
