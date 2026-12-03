@@ -10,7 +10,6 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -155,13 +154,21 @@ fn stream_response(
     let rid = request_id.clone();
     let guard = CleanupGuard { state, request_id };
 
-    let sse_stream = UnboundedReceiverStream::new(event_rx)
-        .map(move |ev| {
-            // Hold the guard alive for the lifetime of the stream.
-            let _ = &guard;
-            events_for(ev, &rid, &model, created)
-        })
-        .flat_map(futures::stream::iter);
+    // End the stream right after the terminal event. The registry still holds
+    // the sender until the guard drops, so waiting for the channel to close
+    // would keep the response open forever after `[DONE]`.
+    let sse_stream = futures::stream::unfold(Some(event_rx), |rx| async move {
+        let mut rx = rx?;
+        let ev = rx.recv().await?;
+        let terminal = matches!(ev, RequestEvent::Done(_) | RequestEvent::Error(_));
+        Some((ev, if terminal { None } else { Some(rx) }))
+    })
+    .map(move |ev| {
+        // Hold the guard alive for the lifetime of the stream.
+        let _ = &guard;
+        events_for(ev, &rid, &model, created)
+    })
+    .flat_map(futures::stream::iter);
 
     Sse::new(sse_stream).into_response()
 }

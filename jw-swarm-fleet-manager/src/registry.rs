@@ -76,8 +76,25 @@ impl Registry {
         );
     }
 
+    /// Remove a node and fail every request still in flight on it, so
+    /// clients get an error instead of waiting forever.
     pub fn remove_node(&self, node_id: &str) {
-        self.inner.write().unwrap().nodes.remove(node_id);
+        let orphaned: Vec<(String, mpsc::UnboundedSender<RequestEvent>)> = {
+            let mut inner = self.inner.write().unwrap();
+            inner.nodes.remove(node_id);
+            inner
+                .pending
+                .iter()
+                .filter(|(_, m)| m.node_id == node_id)
+                .map(|(id, m)| (id.clone(), m.tx.clone()))
+                .collect()
+        };
+        for (request_id, tx) in orphaned {
+            let _ = tx.send(RequestEvent::Error(crate::proto::ProtoError {
+                request_id,
+                message: "node disconnected before completing the request".into(),
+            }));
+        }
     }
 
     pub fn update_metrics(&self, node_id: &str, metrics: Metrics, state: ScheduleStateValue) {
@@ -103,8 +120,28 @@ impl Registry {
     }
 
     /// Snapshot of all current nodes.
+    ///
+    /// `metrics.in_flight` is raised to the number of requests this Fleet
+    /// Manager has dispatched to the node and not yet seen finish, so routing
+    /// spreads load even when a node under-reports between heartbeats.
     pub fn snapshot(&self) -> Vec<NodeState> {
-        self.inner.read().unwrap().nodes.values().cloned().collect()
+        let inner = self.inner.read().unwrap();
+        let mut counts: HashMap<&str, u32> = HashMap::new();
+        for m in inner.pending.values() {
+            *counts.entry(m.node_id.as_str()).or_default() += 1;
+        }
+        inner
+            .nodes
+            .values()
+            .cloned()
+            .map(|mut n| {
+                let pending = counts.get(n.node_id.as_str()).copied().unwrap_or(0);
+                if let Some(m) = n.metrics.as_mut() {
+                    m.in_flight = m.in_flight.max(pending);
+                }
+                n
+            })
+            .collect()
     }
 
     /// Distinct set of models that have at least one ready, awake node.
