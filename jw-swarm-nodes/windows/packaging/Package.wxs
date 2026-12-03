@@ -4,7 +4,7 @@
 
   <Package Name="JW Swarm Node"
            Manufacturer="JW Swarm"
-           Version="0.1.0.0"
+           Version="$(var.ProductVersion)"
            UpgradeCode="6f9d2a1e-3b4c-4d5e-9f10-2a3b4c5d6e7f"
            Scope="perMachine"
            Compressed="yes">
