@@ -25,15 +25,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: jw-swarm-nodes/linux
+      - name: Install Vulkan build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc spirv-headers
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features vulkan -- -D warnings
+      - name: Test
+        run: cargo test --all-targets
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --features vulkan
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
       - name: Build .deb
-        run: cargo deb
+        run: cargo deb --features vulkan
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7
         with:
@@ -44,160 +54,57 @@ jobs:
   macos:
     name: macOS node (Swift)
     runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: jw-swarm-nodes/macos
     steps:
       - uses: actions/checkout@v7
-      - name: Check for project
-        id: check
+      - name: Build .app and .dmg
+        run: ./build-app.sh release --dmg
+      - name: Smoke test (app launches and links its frameworks)
         run: |
-          if [ -f jw-swarm-nodes/macos/Package.swift ] || ls jw-swarm-nodes/macos/*.xcodeproj >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
+          set +e
+          ./build/JWSwarmNode.app/Contents/MacOS/JWSwarmNode &
+          pid=$!
+          sleep 5
+          if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid"
+            echo "app still running after 5s: OK"
           else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::macOS node project not present yet (Phase 4); skipping build."
-          fi
-      - name: Build & package (.dmg/.pkg)
-        if: steps.check.outputs.present == 'true'
-        working-directory: jw-swarm-nodes/macos
-        env:
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        run: |
-          if [ -f Package.swift ]; then
-            swift build -c release
-
-            APP_NAME="JWSwarmNode"
-            BUILD_ROOT="build"
-            APP_BUNDLE="$BUILD_ROOT/$APP_NAME.app"
-            RELEASE_BIN=$(find .build -path "*-apple-macosx/release/$APP_NAME" -type f | head -n 1)
-
-            if [ -z "$RELEASE_BIN" ]; then
-              echo "::error::Could not locate SwiftPM release binary for $APP_NAME"
-              exit 1
-            fi
-
-            rm -rf "$APP_BUNDLE"
-            mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-            cp "$RELEASE_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-            chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-
-            # Copy SwiftPM-generated resource bundle(s) (menu-bar icon, etc.)
-            # into Resources (codesign-safe location). Runtime icon loader
-            # resolves this path directly.
-            RELEASE_DIR=$(dirname "$RELEASE_BIN")
-            for b in "$RELEASE_DIR"/*.bundle; do
-              [ -e "$b" ] || continue
-              cp -R "$b" "$APP_BUNDLE/Contents/Resources/"
-            done
-
-            ICON_SVG="Sources/JWSwarmNode/Resources/JWIcon.svg"
-            if [ -f "$ICON_SVG" ]; then
-              TMP_DIR=$(mktemp -d)
-              ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
-              mkdir -p "$ICONSET_DIR"
-              BASE_PNG="$TMP_DIR/icon_1024.png"
-
-              sips -s format png "$ICON_SVG" --out "$BASE_PNG" >/dev/null
-
-              sips -z 16 16 "$BASE_PNG" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
-              sips -z 32 32 "$BASE_PNG" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
-              sips -z 32 32 "$BASE_PNG" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
-              sips -z 64 64 "$BASE_PNG" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
-              sips -z 128 128 "$BASE_PNG" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
-              sips -z 256 256 "$BASE_PNG" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
-              sips -z 256 256 "$BASE_PNG" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
-              sips -z 512 512 "$BASE_PNG" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
-              sips -z 512 512 "$BASE_PNG" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
-              cp "$BASE_PNG" "$ICONSET_DIR/icon_512x512@2x.png"
-
-              iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-              rm -rf "$TMP_DIR"
-            fi
-
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '  <key>CFBundleDevelopmentRegion</key>' \
-              '  <string>en</string>' \
-              '  <key>CFBundleExecutable</key>' \
-              '  <string>JWSwarmNode</string>' \
-              '  <key>CFBundleIdentifier</key>' \
-              '  <string>com.jwraats.jwswarmnode</string>' \
-              '  <key>CFBundleInfoDictionaryVersion</key>' \
-              '  <string>6.0</string>' \
-              '  <key>CFBundleIconFile</key>' \
-              '  <string>AppIcon</string>' \
-              '  <key>CFBundleName</key>' \
-              '  <string>JW Swarm Node</string>' \
-              '  <key>CFBundlePackageType</key>' \
-              '  <string>APPL</string>' \
-              '  <key>CFBundleShortVersionString</key>' \
-              '  <string>0.1.0</string>' \
-              '  <key>CFBundleVersion</key>' \
-              '  <string>1</string>' \
-              '  <key>LSMinimumSystemVersion</key>' \
-              '  <string>13.3</string>' \
-              '  <key>LSUIElement</key>' \
-              '  <true/>' \
-              '</dict>' \
-              '</plist>' > "$APP_BUNDLE/Contents/Info.plist"
-
-            if [ -n "$MACOS_SIGN_IDENTITY" ]; then
-              echo "Using Developer ID signing identity: $MACOS_SIGN_IDENTITY"
-              codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$APP_BUNDLE"
-            else
-              echo "::notice::MACOS_SIGN_IDENTITY not set; using ad-hoc signing for integrity."
-              codesign --force --deep --sign - "$APP_BUNDLE"
-            fi
-
-            codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-
-            mkdir -p "$BUILD_ROOT"
-            hdiutil create -volname "JW Swarm Node" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$BUILD_ROOT/$APP_NAME.dmg"
-          else
-            xcodebuild -scheme JWSwarmNode -configuration Release
+            wait "$pid"
+            echo "::error::app exited early with status $?"
+            exit 1
           fi
       - name: Upload macOS package
-        if: steps.check.outputs.present == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: jw-swarm-node-macos
-          path: |
-            jw-swarm-nodes/macos/.build/*-apple-macosx/release/JWSwarmNode
-            jw-swarm-nodes/macos/build/**/*.dmg
-            jw-swarm-nodes/macos/build/**/*.pkg
-            jw-swarm-nodes/macos/build/**/*.app
-          if-no-files-found: ignore
+          path: jw-swarm-nodes/macos/build/*.dmg
+          if-no-files-found: error
 
   # -------------------------------------------------------------- Windows ----
   windows:
-    name: Windows node (.NET / WinUI 3)
+    name: Windows node (.NET / WinForms)
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: jw-swarm-nodes/windows
     steps:
       - uses: actions/checkout@v7
-      - name: Check for project
-        id: check
-        shell: pwsh
-        run: |
-          if (Get-ChildItem -Path jw-swarm-nodes/windows -Recurse -Include *.sln,*.csproj -ErrorAction SilentlyContinue) {
-            "present=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            "present=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            Write-Output "::notice::Windows node project not present yet (Phase 5); skipping build."
-          }
       - name: Setup .NET
-        if: steps.check.outputs.present == 'true'
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
-      - name: Build & package (.msi)
-        if: steps.check.outputs.present == 'true'
-        working-directory: jw-swarm-nodes/windows
+      - name: Build
         run: dotnet build -c Release
+      - name: Test
+        run: dotnet test --project tests/JwSwarmNode.Core.Tests -c Release
+      - name: Build .msi
+        shell: pwsh
+        run: ./packaging/build-msi.ps1
       - name: Upload Windows package
-        if: steps.check.outputs.present == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: jw-swarm-node-windows
-          path: jw-swarm-nodes/windows/**/bin/Release/**/*.{msi,exe}
-          if-no-files-found: ignore
+          path: jw-swarm-nodes/windows/packaging/bin/**/*.msi
+          if-no-files-found: error

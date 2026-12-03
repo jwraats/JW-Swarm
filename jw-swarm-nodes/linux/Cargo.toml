@@ -9,6 +9,17 @@ license = "MIT"
 name = "jw-swarm-node"
 path = "src/main.rs"
 
+# GPU backends for llama.cpp. Release .deb packages are built with `vulkan`,
+# which covers NVIDIA, AMD and Intel GPUs through their Vulkan drivers and
+# falls back to the CPU when no GPU is present. `cuda` and `rocm` give the
+# best performance on NVIDIA and AMD and need the CUDA or ROCm toolkit to
+# build and run.
+[features]
+default = []
+vulkan = ["llama-cpp-2/vulkan"]
+cuda = ["llama-cpp-2/cuda"]
+rocm = ["llama-cpp-2/rocm"]
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"

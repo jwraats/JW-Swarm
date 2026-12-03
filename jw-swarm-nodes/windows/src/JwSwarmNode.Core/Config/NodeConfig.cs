@@ -7,6 +7,12 @@ public sealed class Limits
 {
     [JsonPropertyName("gpu_power_pct")] public byte GpuPowerPct { get; set; } = 100;
     [JsonPropertyName("memory_limit_mb")] public ulong MemoryLimitMb { get; set; } = 24000;
+
+    /// <summary>Model layers to offload to the GPU. Null offloads all; 0 keeps inference on the CPU.</summary>
+    [JsonPropertyName("gpu_layers")] public int? GpuLayers { get; set; }
+
+    /// <summary>Largest context window (tokens) a request may use.</summary>
+    [JsonPropertyName("max_context")] public uint MaxContext { get; set; } = 8192;
 }
 
 public sealed class Schedule
@@ -59,25 +65,30 @@ public sealed class NodeConfig
 
     public string ModelDir() => Path.Combine(DataDir(), "models");
 
-    /// <summary>Loads config from disk, generating a fresh one on first run.</summary>
+    /// <summary>
+    /// Loads config from disk, generating a fresh one on first run. A config
+    /// file that exists but does not parse is an error: regenerating it would
+    /// overwrite the owner's settings and give the node a new id that no
+    /// longer matches its enrolled certificate.
+    /// </summary>
     public static NodeConfig Load()
     {
         var path = ConfigPath();
-        if (File.Exists(path))
+        if (!File.Exists(path)) return Generate();
+        try
         {
-            try
-            {
-                var text = File.ReadAllText(path);
-                var cfg = JsonSerializer.Deserialize<NodeConfig>(text, JsonOptions);
-                if (cfg is not null) return cfg;
-            }
-            catch (Exception)
-            {
-                // Fall through to regenerate on a corrupt config.
-            }
+            return Parse(File.ReadAllText(path));
         }
-        return Generate();
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            throw new InvalidDataException($"Invalid config file {path}: {ex.Message}", ex);
+        }
     }
+
+    /// <summary>Parses config JSON text.</summary>
+    public static NodeConfig Parse(string text)
+        => JsonSerializer.Deserialize<NodeConfig>(text, JsonOptions)
+           ?? throw new InvalidDataException("config is empty");
 
     /// <summary>Creates and persists a default configuration with a new node id.</summary>
     public static NodeConfig Generate()

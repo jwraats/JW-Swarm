@@ -151,7 +151,7 @@ curl -s https://swarm.example.com/v1/models
 
 - The node is registered only when it appears in `/admin/nodes`.
 - A model appears in `/v1/models` only after the node downloads it and reports it in `ready_models`.
-- The included catalog now has an Apple-compatible `qwen35-9b` GGUF example; older Apple `mlx` entries are still placeholders and are intentionally skipped by the current macOS app.
+- The included catalog serves GGUF files with verified hashes to every node; Macs get a smaller `qwen35-9b` quant. `qwen3-coder` (30B-A3B, about 19 GB) needs a Mac with 32 GB or more of unified memory.
 
 ## Fleet Manager side
 

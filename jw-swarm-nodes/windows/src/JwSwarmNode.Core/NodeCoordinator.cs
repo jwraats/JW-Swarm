@@ -47,11 +47,26 @@ public sealed class NodeCoordinator : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private Task? _runTask;
     private volatile bool _awake = true;
+    private string _scheduleState = ScheduleStateValue.Awake;
+    private readonly object _scheduleLock = new();
 
     public NodeCoordinator(NodeConfig config)
     {
         _config = config;
-        _backend = new BackendManager(config.Limits.MemoryLimitMb);
+        _backend = new BackendManager(new BackendSettings(
+            config.Limits.MemoryLimitMb,
+            config.Limits.GpuLayers,
+            config.Limits.GpuPowerPct,
+            config.Limits.MaxContext));
+        _scheduleState = Scheduling.IsWithinWindow(config.Schedule, DateTime.Now)
+            ? ScheduleStateValue.Awake
+            : ScheduleStateValue.Asleep;
+    }
+
+    /// <summary>Current schedule state reported to the Fleet Manager.</summary>
+    public string ScheduleState
+    {
+        get { lock (_scheduleLock) { return _scheduleState; } }
     }
 
     public bool Connected { get; private set; }
@@ -81,8 +96,7 @@ public sealed class NodeCoordinator : IAsyncDisposable
         {
             if (_awake == value) return;
             _awake = value;
-            SendScheduleState();
-            SendHeartbeat();
+            UpdateSchedule();
             StateChanged?.Invoke();
         }
     }
@@ -145,8 +159,9 @@ public sealed class NodeCoordinator : IAsyncDisposable
         var tunnelTask = _tunnel.RunAsync(ct);
         var heartbeatTask = HeartbeatLoopAsync(ct);
         var repollTask = CatalogRepollLoopAsync(ct);
+        var scheduleTask = ScheduleLoopAsync(ct);
 
-        await Task.WhenAll(tunnelTask, heartbeatTask, repollTask);
+        await Task.WhenAll(tunnelTask, heartbeatTask, repollTask, scheduleTask);
     }
 
     private void OnConnectionChanged(bool connected)
@@ -164,9 +179,48 @@ public sealed class NodeCoordinator : IAsyncDisposable
         StateChanged?.Invoke();
     }
 
+    /// <summary>
+    /// Re-evaluates the schedule: awake only when the owner toggle is on and
+    /// the configured window applies; leaving it drains in-flight requests
+    /// before reporting asleep.
+    /// </summary>
+    private void UpdateSchedule()
+    {
+        bool changed;
+        lock (_scheduleLock)
+        {
+            var wantAwake = _awake && Scheduling.IsWithinWindow(_config.Schedule, DateTime.Now);
+            var next = Scheduling.Next(_scheduleState, wantAwake, _backend.InFlight);
+            changed = next != _scheduleState;
+            _scheduleState = next;
+        }
+        if (changed)
+        {
+            SendScheduleState();
+            SendHeartbeat();
+            StateChanged?.Invoke();
+        }
+    }
+
+    private async Task ScheduleLoopAsync(CancellationToken ct)
+    {
+        var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                UpdateSchedule();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown requested.
+        }
+    }
+
     private void SendRegister()
     {
-        var vendor = GpuDetect.Vendor();
+        var (vendor, gpuName) = GpuDetect.Detect();
         var register = new Register
         {
             NodeId = _config.NodeId,
@@ -175,7 +229,7 @@ public sealed class NodeCoordinator : IAsyncDisposable
             Gpu = new GpuInfo
             {
                 Vendor = vendor,
-                Name = GpuDetect.Name(vendor),
+                Name = gpuName,
                 VramMb = _config.Limits.MemoryLimitMb,
             },
             Limits = new OwnerLimits
@@ -194,11 +248,12 @@ public sealed class NodeCoordinator : IAsyncDisposable
         var metrics = MetricsCollector.Collect();
         metrics.Tps = _backend.Stats().AvgTps;
         metrics.LatencyMs = _tunnel?.LatencyMs ?? 0;
+        metrics.InFlight = (uint)Math.Max(0, _backend.InFlight);
         var hb = new Heartbeat
         {
             NodeId = _config.NodeId,
             Metrics = metrics,
-            ScheduleState = _awake ? ScheduleStateValue.Awake : ScheduleStateValue.Asleep,
+            ScheduleState = ScheduleState,
         };
         _tunnel?.Send(MessageCodec.Encode(MessageType.Heartbeat, hb));
     }
@@ -209,7 +264,7 @@ public sealed class NodeCoordinator : IAsyncDisposable
         _tunnel?.Send(MessageCodec.Encode(MessageType.ScheduleState, new ScheduleState
         {
             NodeId = _config.NodeId,
-            State = _awake ? ScheduleStateValue.Awake : ScheduleStateValue.Asleep,
+            State = ScheduleState,
         }));
     }
 
@@ -360,7 +415,7 @@ public sealed class NodeCoordinator : IAsyncDisposable
                 },
             };
             var dir = await downloader.DownloadModelAsync(model, modelRoot);
-            _backend.Register(model.Id, dir);
+            _backend.Register(model.Id, dir, model.ContextLength);
 
             var ready = _backend.Ready().Contains(model.Id);
             _modelStates[model.Id] = ready

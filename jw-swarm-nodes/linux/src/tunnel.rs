@@ -1,11 +1,11 @@
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::{mpsc, watch};
-use tungstenite::protocol::Message as WsMessage;
-use tracing::{info, warn};
 use futures::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+use tungstenite::protocol::Message as WsMessage;
 
 /// Interval between WebSocket keepalive pings, mirroring the macOS tunnel.
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
@@ -68,8 +68,13 @@ impl Tunnel {
                 };
 
                 let (mut ws, _) = match tokio_tungstenite::connect_async_tls_with_config(
-                    &url, None, false, Some(conn.clone()),
-                ).await {
+                    &url,
+                    None,
+                    false,
+                    Some(conn.clone()),
+                )
+                .await
+                {
                     Ok(s) => s,
                     Err(e) => {
                         warn!("connect: {}", e);
@@ -88,14 +93,9 @@ impl Tunnel {
                 let _ = ctx_tx.send(true);
 
                 // Drain queued outbound messages
-                loop {
-                    match orx.try_recv() {
-                        Ok(s) => {
-                            if ws.send(WsMessage::Text(s.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok(s) = orx.try_recv() {
+                    if ws.send(WsMessage::Text(s.into())).await.is_err() {
+                        break;
                     }
                 }
 

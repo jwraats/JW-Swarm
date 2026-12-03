@@ -256,6 +256,26 @@ impl Db {
         Ok(())
     }
 
+    /// Whether an unused, unexpired token exists for this node, without
+    /// consuming it. Used to reject bad requests before signing anything.
+    pub async fn enrollment_token_valid(
+        &self,
+        token_hash: &str,
+        node_id: &str,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<bool> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM enrollment_tokens
+             WHERE token_hash = ? AND node_id = ? AND used_at IS NULL AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(node_id)
+        .bind(now_rfc3339)
+        .fetch_one(&*self.pool)
+        .await?;
+        Ok(n == 1)
+    }
+
     pub async fn consume_enrollment_token(
         &self,
         token_hash: &str,

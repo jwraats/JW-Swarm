@@ -130,6 +130,11 @@ public sealed class Done
 {
     [JsonPropertyName("request_id")] public string RequestId { get; set; } = "";
     [JsonPropertyName("usage")] public Usage Usage { get; set; } = new();
+
+    /// <summary>"stop" or "length". Omitted from the wire when null.</summary>
+    [JsonPropertyName("finish_reason")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FinishReason { get; set; }
 }
 
 public sealed class ProtoError

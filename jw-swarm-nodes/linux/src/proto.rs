@@ -132,6 +132,9 @@ pub struct TokenChunk {
 pub struct Done {
     pub request_id: String,
     pub usage: Usage,
+    /// `stop` (end of turn or stop sequence) or `length` (token limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,5 +169,106 @@ impl Message {
     /// Parse a JSON string from the wire.
     pub fn from_json(s: &str) -> serde_json::Result<Self> {
         serde_json::from_str(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_request_has_no_payload() {
+        let json = Message::CatalogRequest.to_json().unwrap();
+        assert_eq!(json, r#"{"type":"CatalogRequest"}"#);
+        assert!(matches!(
+            Message::from_json(&json).unwrap(),
+            Message::CatalogRequest
+        ));
+    }
+
+    #[test]
+    fn register_wire_shape() {
+        let msg = Message::Register(Register {
+            node_id: "n1".into(),
+            hostname: "box".into(),
+            os: OsKind::Linux,
+            gpu: GpuInfo {
+                vendor: GpuVendor::Nvidia,
+                name: "RTX".into(),
+                vram_mb: 24000,
+            },
+            limits: OwnerLimits {
+                gpu_power_pct: 80,
+                memory_limit_mb: 16000,
+            },
+            selected_models: vec!["m".into()],
+        });
+        let v: Value = serde_json::from_str(&msg.to_json().unwrap()).unwrap();
+        assert_eq!(v["type"], "Register");
+        assert_eq!(v["payload"]["os"], "linux");
+        assert_eq!(v["payload"]["gpu"]["vendor"], "nvidia");
+        assert_eq!(v["payload"]["limits"]["gpu_power_pct"], 80);
+    }
+
+    #[test]
+    fn decodes_catalog_response_from_fleet_manager() {
+        let wire = json!({
+            "type": "CatalogResponse",
+            "payload": { "models": [{
+                "id": "qwen3-coder",
+                "display_name": "Qwen3 Coder",
+                "download_url": "https://example.com/q.gguf",
+                "sha256": "abc",
+                "size_bytes": 10,
+                "context_length": 32768,
+                "params_billions": 7.6,
+                "backend": "llama.cpp"
+            }]}
+        })
+        .to_string();
+        match Message::from_json(&wire).unwrap() {
+            Message::CatalogResponse(cr) => {
+                assert_eq!(cr.models.len(), 1);
+                assert_eq!(cr.models[0].backend, Backend::LlamaCpp);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_prompt_dispatch_with_arbitrary_payload() {
+        let wire = json!({
+            "type": "PromptDispatch",
+            "payload": {
+                "request_id": "r1",
+                "model": "m",
+                "payload": { "messages": [{ "role": "user", "content": "hi" }], "stream": true }
+            }
+        })
+        .to_string();
+        match Message::from_json(&wire).unwrap() {
+            Message::PromptDispatch(pd) => {
+                assert_eq!(pd.request_id, "r1");
+                assert_eq!(pd.payload["messages"][0]["content"], "hi");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schedule_states_are_lowercase() {
+        for (st, s) in [
+            (ScheduleStateValue::Awake, "awake"),
+            (ScheduleStateValue::Asleep, "asleep"),
+            (ScheduleStateValue::Draining, "draining"),
+        ] {
+            assert_eq!(serde_json::to_value(st).unwrap(), json!(s));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_message_type() {
+        assert!(Message::from_json(r#"{"type":"Bogus","payload":{}}"#).is_err());
     }
 }

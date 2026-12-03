@@ -30,9 +30,9 @@ Developer → Opencode → HAProxy → Fleet Manager → (tunnel) → Inference 
 | Component       | Stack                                  | Notes                                            |
 | --------------- | -------------------------------------- | ------------------------------------------------ |
 | Fleet Manager   | Rust                                   | High-concurrency WebSocket fan-out, single binary |
-| macOS node      | Swift / SwiftUI menu-bar app           | `llama.swift` backend today; MLX remains future work |
-| Windows node    | C# / WinUI 3 system-tray app           | vLLM (CUDA) / llama.cpp (ROCm)                   |
-| Linux node      | Rust CLI `jw-swarm-node` + systemd     | vLLM (CUDA) / llama.cpp (ROCm)                   |
+| macOS node      | Swift / SwiftUI menu-bar app           | llama.cpp via `llama.swift` (Metal)              |
+| Windows node    | C# / WinForms system-tray app          | llama.cpp via LLamaSharp (Vulkan or CUDA 12)     |
+| Linux node      | Rust CLI `jw-swarm-node` + systemd     | llama.cpp via `llama-cpp-2` (Vulkan; CUDA/ROCm optional) |
 | Transport       | WebSocket Secure (WSS) + mTLS          | Outbound from node, bidirectional                |
 | Client API      | OpenAI-compatible (HTTP + SSE)         | `/v1/models`, `/v1/chat/completions`            |
 | Model catalog   | Static TOML on Fleet Manager           | Fetched by nodes on connect                      |
@@ -42,15 +42,16 @@ Developer → Opencode → HAProxy → Fleet Manager → (tunnel) → Inference 
 ## 4. Repository Layout
 
 ```
-proto/                  Protocol spec (markdown) + JSON schema — source of truth
-config/models.toml      Static model catalog (allowlist + download URLs + hashes)
-fleet-manager/          Rust: HTTP OpenAI API + WS node endpoint + registry + router + catalog
-nodes/linux/            Rust CLI "jw-swarm-node" + systemd unit
-nodes/macos/            Swift/SwiftUI menu-bar app
-nodes/windows/          C#/WinUI 3 tray app
-deploy/haproxy/         haproxy.cfg
-deploy/certs/           CA + cert generation scripts (mTLS)
-docs/                   architecture.puml, README
+proto/                                  Protocol spec (markdown) + JSON schema — source of truth
+jw-swarm-fleet-manager/                 Rust: OpenAI API + WS node endpoint + registry + router + catalog
+jw-swarm-fleet-manager/config/models.toml  Static model catalog (allowlist + download URLs + hashes)
+jw-swarm-nodes/linux/                   Rust CLI "jw-swarm-node" + systemd unit
+jw-swarm-nodes/macos/                   Swift/SwiftUI menu-bar app
+jw-swarm-nodes/windows/                 C#/WinForms tray app + WiX MSI
+deploy/haproxy/                         haproxy.cfg
+deploy/certs/                           CA + cert generation scripts (mTLS)
+deploy/e2e/                             Local end-to-end run-through
+architecture.puml, sequence.puml        Diagrams
 ```
 
 ## 5. Protocol
@@ -84,39 +85,31 @@ Every message is wrapped in a tagged envelope:
 
 A static TOML file (`config/models.toml`) on the Fleet Manager is the allowlist source of truth.
 
-Each model has a **developer-facing alias** (e.g. `qwen3-coder`) that stays the same regardless of which hardware ultimately serves the request. Under each alias are one or more **hardware-specific variants**, keyed by GPU vendor and inference backend:
+Each model has a **developer-facing alias** (e.g. `qwen3-coder`) that stays the same regardless of which hardware ultimately serves the request. Under each alias are one or more **variants**. All nodes run llama.cpp, so every variant is a single GGUF file. A variant without `vendor` is the default for every GPU vendor; a variant with `vendor` overrides it for that vendor (for example a smaller quant for Macs).
 
-| Vendor        | Backend          | Artifact kind            |
-| ------------- | ---------------- | ------------------------ |
-| Apple Silicon | `llama.swift` today (`mlx` future) | single-file llama.cpp-compatible artifact |
-| NVIDIA        | vLLM (CUDA)      | safetensors / HF repo    |
-| AMD           | llama.cpp (ROCm) | GGUF                     |
-| Intel         | llama.cpp (SYCL/Vulkan) | GGUF              |
-
-When a node connects, the Fleet Manager **resolves the catalog to that node's GPU vendor** and sends only the variants that node can host (each with its own download URL + sha256). The developer always references the alias; the Fleet Manager and node transparently use the correct artifact. Every node of a given vendor runs the identical artifact, verified by sha256 before serving.
+When a node connects, the Fleet Manager **resolves the catalog to that node's GPU vendor** and sends one variant per alias (with its own download URL + sha256). The developer always references the alias. Every node of a given vendor runs the identical artifact, verified by sha256 before serving. The Fleet Manager refuses to start if a variant has a placeholder or malformed hash, a duplicate vendor, or a non-https URL.
 
 ```toml
 [[model]]
-alias = "qwen3-coder"
-display_name = "Qwen3 Coder"
+alias = "qwen35-9b"
+display_name = "Qwen3.5 9B"
+
+[[model.variant]]           # default for all vendors
+backend = "llama.cpp"
+download_url = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf"
+sha256 = "03b74727..."      # full 64-character hash
+size_bytes = 5680522464
+context_length = 262144
+params_billions = 9.0
 
 [[model.variant]]
 vendor = "apple"            # nvidia | amd | apple | intel
-   backend = "llama.cpp"       # vllm | llama.cpp | mlx
-   download_url = "https://example.com/qwen3-coder-apple.gguf"
-sha256 = "..."
-size_bytes = 4200000000
-context_length = 32768
-params_billions = 7.6
-
-[[model.variant]]
-vendor = "nvidia"
-backend = "vllm"
-download_url = "https://example.com/qwen3-coder-cuda"
-sha256 = "..."
-size_bytes = 15200000000
-context_length = 32768
-params_billions = 7.6
+backend = "llama.cpp"
+download_url = "https://huggingface.co/unsloth/Qwen3.5-9B-MTP-GGUF/resolve/main/Qwen3.5-9B-UD-IQ2_M.gguf"
+sha256 = "2f3ab9f9..."
+size_bytes = 3969560928
+context_length = 262144
+params_billions = 9.0
 ```
 
 ## 7. Fleet Manager Design
@@ -199,7 +192,7 @@ total_points     = delivery_points + capacity_points
 - `GET /admin/nodes/{node_id}/earnings` — ledger entries and totals for a node.
 - `GET /admin/leaderboard` — nodes ranked by total points.
 
-These endpoints sit behind the same trust boundary as the rest of the Fleet Manager (HAProxy / mTLS); fine-grained admin auth is future work.
+All `/admin/*` routes need `Authorization: Bearer $JW_ADMIN_TOKEN` and return `403` when no admin token is configured. `/v1/*` routes need one of the API keys in `JW_API_KEYS` / `JW_API_KEYS_FILE`. Keys are compared as SHA-256 digests in constant time.
 
 ## 8. Inference Node Design (per platform)
 
@@ -209,16 +202,18 @@ Each node app implements the same responsibilities:
 2. **Catalog fetch + model download** — pull the vendor-resolved catalog, then for each alias in the owner's `selected_models`, match it (by `id`) to a `CatalogResponse` entry and download that entry's vendor-specific `download_url` into the app data dir, verifying `sha256`. Aliases with no variant for this node's vendor are skipped and reported as not ready.
 3. **Config store** — owner settings persisted locally: GPU power %, memory limit, schedule/sleep windows, selected models.
 4. **Backend manager** — start/stop the inference backend with best-effort limit flags. The backend and artifact are chosen from the alias variant the Fleet Manager resolved for this node's GPU vendor:
-   - Apple Silicon → currently `llama.swift` / llama.cpp-compatible artifact loading on-device. Direct Hugging Face MLX repo execution is not implemented yet.
-   - NVIDIA → vLLM (CUDA), `--gpu-memory-utilization`
-   - AMD → llama.cpp (ROCm)
-   - Intel → llama.cpp (SYCL/Vulkan)
+   - Apple Silicon → llama.cpp via `llama.swift`, Metal.
+   - Linux → llama.cpp via `llama-cpp-2`, Vulkan in packaged builds (CUDA/ROCm as Cargo features).
+   - Windows → llama.cpp via LLamaSharp, Vulkan MSI or CUDA 12 MSI.
+   The node renders prompts with the GGUF's chat template, offloads `gpu_layers` (default all) and sizes the context to `min(max_context, model context)`.
 5. **Scheduler** — enforce sleep windows: drain in-flight requests, then stop accepting and report `asleep`.
 6. **Metrics collector** — sample GPU/VRAM/util/TPS/latency (`nvidia-smi`, macOS tooling, ROCm SMI) and send via `Heartbeat`.
 
 ## 9. Security
 
-- **mTLS** for every node tunnel: a private CA issues the Fleet Manager server cert and one client cert per node. HAProxy/Fleet Manager reject connections without a valid client cert.
+- **mTLS** for every node tunnel: a private CA issues the Fleet Manager server cert and one client cert per node. HAProxy verifies the client cert and passes its CN to the Fleet Manager in `X-Node-CN` (`JW_NODE_IDENTITY_HEADER`); the Fleet Manager rejects a tunnel whose `Register.node_id` does not match that CN.
+- **Enrollment** only signs a CSR whose subject is exactly `CN=<node_id>` for the token's `node_id`.
+- **API keys** guard `/v1/*`; an **admin token** guards `/admin/*` and token management.
 - Nodes initiate **outbound** connections only — no inbound ports or static IPs required on the node side.
 - Model artifacts are verified by **sha256** against the catalog before use.
 
@@ -259,22 +254,25 @@ When enrollment is disabled, every bootstrap/enrollment route returns `404`, and
 
 ## 10. Limits Enforcement
 
-Best-effort, via backend launch flags (e.g. vLLM `--gpu-memory-utilization`, llama.cpp layer/mem flags). Hard OS-level isolation (cgroups, MPS, job objects) is out of scope for the first iteration.
+Best-effort, in the node: `memory_limit_mb` caps which models are advertised, `gpu_layers` and `max_context` bound VRAM use, and `gpu_power_pct` below 100 paces token generation (Linux and Windows). Hard OS-level isolation (cgroups, MPS, job objects) is out of scope for the first iteration.
 
 ## 11. Implementation Phases
 
-- **P1 — Protocol & catalog** *(this iteration)*: JSON schema in `proto/`, message spec, `config/models.toml` format.
-- **P2 — Fleet Manager** *(this iteration)*: registry, WS endpoint, catalog service, router, OpenAI HTTP API + dispatcher.
+All phases below are implemented.
+
+- **P1 — Protocol & catalog**: JSON schema in `proto/`, message spec, `config/models.toml` format.
+- **P2 — Fleet Manager**: registry, WS endpoint, catalog service, router, OpenAI HTTP API + dispatcher.
 - **P2.5 — Persistence & earnings**: SQLite (`sqlx`) schema + migrations, node/session/delivery recording, points accounting service, read-only earnings/admin API.
 - **P2.6 — Bootstrap enrollment**: one-time token issuance, CA download, CSR signing API; self-service node certificate provisioning (see [§9.1](#91-bootstrap-enrollment)).
 - **P3 — Linux node** (Rust `jw-swarm-node` + systemd) — reference node implementation.
 - **P4 — macOS node** (Swift/SwiftUI menu-bar app).
-- **P5 — Windows node** (C#/WinUI 3 tray app).
+- **P5 — Windows node** (C#/WinForms tray app).
 - **P6 — Deploy & end-to-end**: mTLS cert scripts, HAProxy config, full run-through.
 
 ## 12. Out of Scope (first iteration)
 
 - Hard OS-level resource isolation.
-- Billing / quotas / multi-tenant auth beyond mTLS.
+- Billing / quotas / per-user rate limits beyond HAProxy's per-IP limits.
+- OpenAI tool calling (function calls) in `/v1/chat/completions`.
 - Web admin dashboard (earnings exposed via read-only API only; points are tracked but not yet redeemable).
 - Runtime catalog editing API (catalog is static TOML for now).

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::accounting::Accounting;
+use crate::auth::AuthConfig;
 use crate::catalog::Catalog;
 use crate::db::Db;
 use crate::registry::Registry;
@@ -13,7 +14,6 @@ pub struct EnrollmentConfig {
     pub enabled: bool,
     pub ca_cert_path: String,
     pub ca_key_path: String,
-    pub admin_token: Option<String>,
     pub default_token_ttl_seconds: i64,
     pub cert_valid_days: u32,
 }
@@ -29,11 +29,6 @@ impl EnrollmentConfig {
             .unwrap_or_else(|_| "/etc/jw-swarm/ca/ca.crt".to_string());
         let ca_key_path = std::env::var("JW_ENROLL_CA_KEY")
             .unwrap_or_else(|_| "/etc/jw-swarm/ca/ca.key".to_string());
-
-        let admin_token = std::env::var("JW_ENROLL_ADMIN_TOKEN")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
 
         let default_token_ttl_seconds = std::env::var("JW_ENROLL_TOKEN_TTL_SECONDS")
             .ok()
@@ -51,7 +46,6 @@ impl EnrollmentConfig {
             enabled,
             ca_cert_path,
             ca_key_path,
-            admin_token,
             default_token_ttl_seconds,
             cert_valid_days,
         }
@@ -66,10 +60,11 @@ pub struct AppState {
     pub db: Db,
     pub accounting: Accounting,
     pub enrollment: EnrollmentConfig,
+    pub auth: AuthConfig,
 }
 
 impl AppState {
-    pub fn new(catalog: Catalog, db: Db) -> Self {
+    pub fn new(catalog: Catalog, db: Db, auth: AuthConfig) -> Self {
         Self {
             registry: Registry::new(),
             catalog: Arc::new(catalog),
@@ -77,6 +72,7 @@ impl AppState {
             db,
             accounting: Accounting::default(),
             enrollment: EnrollmentConfig::from_env(),
+            auth,
         }
     }
 }

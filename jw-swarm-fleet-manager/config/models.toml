@@ -5,87 +5,53 @@
 # CatalogResponse message.
 #
 # Each model has a developer-facing `alias` that stays the same regardless of
-# hardware (e.g. a client always asks for "qwen3-coder"). Each `[[model.variant]]`
-# is the hardware-specific artifact the Fleet Manager resolves per node based on
-# the node's GPU vendor, so:
-#   - Apple Silicon  -> currently a llama.cpp-compatible single-file artifact
-#   - NVIDIA         -> CUDA (vLLM) model
-#   - AMD            -> ROCm (llama.cpp) model
-#   - Intel          -> SYCL/Vulkan (llama.cpp) model
+# hardware (a client always asks for "qwen3-coder"). Each `[[model.variant]]`
+# is a concrete artifact. A variant without `vendor` is the default for every
+# GPU vendor; a variant with `vendor` overrides the default for that vendor only.
 #
-# Each variant includes a download URL and sha256 so every node of a given
-# vendor runs the exact same artifact.
+# All three nodes (Linux, Windows, macOS) run llama.cpp, so every variant is a
+# single GGUF file. GPU offload comes from the node build (Metal on macOS,
+# Vulkan by default on Linux and Windows, CUDA/ROCm as optional builds).
 #
-# Important:
-# - The current macOS node does not run Hugging Face MLX repos directly.
-# - Apple variants must therefore point at single-file artifacts that the
-#   bundled `llama.swift` backend can load.
-# - Placeholder all-zero sha256 values below are examples only and must be
-#   replaced before expecting those models to download successfully.
+# Every variant must have the real sha256 and exact size of the file at
+# `download_url`. The Fleet Manager refuses to start on an all-zero or malformed
+# hash, and nodes delete a download whose hash does not match.
+# Hashes below come from the Hugging Face API (`lfs.oid`):
+#   https://huggingface.co/api/models/<repo>/tree/main
 #
-# `backend` values: vllm | llama.cpp | mlx
-# `vendor`  values: nvidia | amd | apple | intel
+# `backend` values: llama.cpp  (vllm and mlx are reserved, no node runs them)
+# `vendor`  values: nvidia | amd | apple | intel  (omit for the default)
 
 # ---------------------------------------------------------------------------
+# Qwen3-Coder 30B-A3B: mixture of experts, 3B active parameters, so it is fast
+# for its size. Needs about 19 GB of VRAM or unified memory plus KV cache.
 [[model]]
 alias = "qwen3-coder"
-display_name = "Qwen3 Coder"
+display_name = "Qwen3 Coder 30B-A3B"
 
 [[model.variant]]
-vendor = "apple"
-backend = "mlx"
-download_url = "https://huggingface.co/mlx-community/Qwen3-Coder-7B-Instruct-4bit/resolve/main/model.safetensors"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 4200000000
-context_length = 32768
-params_billions = 7.6
-
-[[model.variant]]
-vendor = "nvidia"
-backend = "vllm"
-download_url = "https://huggingface.co/Qwen/Qwen3-Coder-7B-Instruct/resolve/main/model.safetensors"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 15200000000
-context_length = 32768
-params_billions = 7.6
-
-[[model.variant]]
-vendor = "amd"
 backend = "llama.cpp"
-download_url = "https://huggingface.co/Qwen/Qwen3-Coder-7B-Instruct-GGUF/resolve/main/qwen3-coder-7b-instruct-q4_k_m.gguf"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 4683073024
-context_length = 32768
-params_billions = 7.6
-
-[[model.variant]]
-vendor = "intel"
-backend = "llama.cpp"
-download_url = "https://huggingface.co/Qwen/Qwen3-Coder-7B-Instruct-GGUF/resolve/main/qwen3-coder-7b-instruct-q4_k_m.gguf"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 4683073024
-context_length = 32768
-params_billions = 7.6
+download_url = "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+sha256 = "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
+size_bytes = 18556689568
+context_length = 262144
+params_billions = 30.5
 
 # ---------------------------------------------------------------------------
-[[model]]
-alias = "qwen3-coder-32b"
-display_name = "Qwen3 Coder 32B"
-
-[[model.variant]]
-vendor = "apple"
-backend = "mlx"
-download_url = "https://huggingface.co/mlx-community/Qwen3-Coder-32B-Instruct-4bit/resolve/main/model.safetensors"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 18000000000
-context_length = 32768
-params_billions = 32.5
-
-# ---------------------------------------------------------------------------
+# Qwen3.5 9B: general model that fits on 8 GB GPUs.
 [[model]]
 alias = "qwen35-9b"
 display_name = "Qwen3.5 9B"
 
+[[model.variant]]
+backend = "llama.cpp"
+download_url = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf"
+sha256 = "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+size_bytes = 5680522464
+context_length = 262144
+params_billions = 9.0
+
+# Smaller quant for Macs with 8-16 GB of unified memory.
 [[model.variant]]
 vendor = "apple"
 backend = "llama.cpp"
@@ -94,21 +60,3 @@ sha256 = "2f3ab9f96fc4bd72c5bde1c32d3355ffc067e6f00e7dc22b234278d37abb4bb9"
 size_bytes = 3969560928
 context_length = 262144
 params_billions = 9.0
-
-[[model.variant]]
-vendor = "nvidia"
-backend = "vllm"
-download_url = "https://huggingface.co/Qwen/Qwen3-Coder-32B-Instruct/resolve/main/model.safetensors"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 65000000000
-context_length = 32768
-params_billions = 32.5
-
-[[model.variant]]
-vendor = "amd"
-backend = "llama.cpp"
-download_url = "https://huggingface.co/Qwen/Qwen3-Coder-32B-Instruct-GGUF/resolve/main/qwen3-coder-32b-instruct-q4_k_m.gguf"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-size_bytes = 19851959296
-context_length = 32768
-params_billions = 32.5

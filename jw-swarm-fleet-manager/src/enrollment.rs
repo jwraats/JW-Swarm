@@ -94,8 +94,14 @@ pub async fn create_token(
     if body.node_id.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "node_id is required");
     }
+    if !valid_node_id(body.node_id.trim()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "node_id may only contain letters, digits, '-', '_' and '.' (max 64)",
+        );
+    }
 
-    if !is_authorized_admin(&headers, state.enrollment.admin_token.as_deref()) {
+    if !state.auth.check_admin(&headers) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
@@ -120,9 +126,7 @@ pub async fn create_token(
     );
     let token_hash = hash_token(&token);
 
-    let created_by = extract_bearer(&headers)
-        .map(|_| "api-admin")
-        .unwrap_or("admin");
+    let created_by = "api-admin";
 
     if let Err(e) = state
         .db
@@ -146,7 +150,7 @@ pub async fn admin_list_tokens(State(state): State<AppState>, headers: HeaderMap
     if !state.enrollment.enabled {
         return json_error(StatusCode::NOT_FOUND, "enrollment disabled");
     }
-    if !is_authorized_admin(&headers, state.enrollment.admin_token.as_deref()) {
+    if !state.auth.check_admin(&headers) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
@@ -181,7 +185,7 @@ pub async fn admin_revoke_token(
     if !state.enrollment.enabled {
         return json_error(StatusCode::NOT_FOUND, "enrollment disabled");
     }
-    if !is_authorized_admin(&headers, state.enrollment.admin_token.as_deref()) {
+    if !state.auth.check_admin(&headers) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if token_hash.trim().is_empty() {
@@ -207,8 +211,8 @@ pub async fn enroll_node(
     }
 
     let node_id = body.node_id.trim();
-    if node_id.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "node_id is required");
+    if !valid_node_id(node_id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid node_id");
     }
     if body.token.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "token is required");
@@ -217,9 +221,30 @@ pub async fn enroll_node(
         return json_error(StatusCode::BAD_REQUEST, "csr_pem must be a PEM CSR");
     }
 
+    let token_hash = hash_token(body.token.trim());
+    let now_rfc3339 = match OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+    {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "time formatting error"),
+    };
+    match state
+        .db
+        .enrollment_token_valid(&token_hash, node_id, &now_rfc3339)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return json_error(StatusCode::UNAUTHORIZED, "invalid or expired token"),
+        Err(e) => {
+            warn!("token lookup failed: {e}");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "token validation failed");
+        }
+    }
+
     let cert_days = state.enrollment.cert_valid_days;
     let signed_cert = match sign_csr_with_ca(
         &body.csr_pem,
+        node_id,
         &state.enrollment.ca_cert_path,
         &state.enrollment.ca_key_path,
         cert_days,
@@ -241,14 +266,6 @@ pub async fn enroll_node(
         }
     };
 
-    let now_rfc3339 = match OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-    {
-        Ok(v) => v,
-        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "time formatting error"),
-    };
-
-    let token_hash = hash_token(body.token.trim());
     let consumed = match state
         .db
         .consume_enrollment_token(&token_hash, node_id, &now_rfc3339)
@@ -274,23 +291,14 @@ pub async fn enroll_node(
     .into_response()
 }
 
-fn is_authorized_admin(headers: &HeaderMap, expected_token: Option<&str>) -> bool {
-    let Some(expected) = expected_token else {
-        return false;
-    };
-    let Some(actual) = extract_bearer(headers) else {
-        return false;
-    };
-    actual == expected
-}
-
-fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let lower = value.to_ascii_lowercase();
-    if !lower.starts_with("bearer ") {
-        return None;
-    }
-    Some(value[7..].trim().to_string())
+/// Node ids end up in certificate subjects, HTTP headers and file names, so
+/// keep them to a conservative character set.
+pub fn valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn hash_token(token: &str) -> String {
@@ -304,6 +312,7 @@ fn hash_token(token: &str) -> String {
 
 async fn sign_csr_with_ca(
     csr_pem: &str,
+    expected_cn: &str,
     ca_cert_path: &str,
     ca_key_path: &str,
     cert_days: u32,
@@ -314,7 +323,28 @@ async fn sign_csr_with_ca(
 
     let dir = std::env::temp_dir().join(format!("jw-enroll-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&dir).await?;
+    let result = sign_csr_in(
+        &dir,
+        csr_pem,
+        expected_cn,
+        ca_cert_path,
+        ca_key_path,
+        cert_days,
+    )
+    .await;
+    // Always clean up, including on validation or signing failures.
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    result
+}
 
+async fn sign_csr_in(
+    dir: &Path,
+    csr_pem: &str,
+    expected_cn: &str,
+    ca_cert_path: &str,
+    ca_key_path: &str,
+    cert_days: u32,
+) -> anyhow::Result<String> {
     let csr_path = dir.join("node.csr");
     let cert_path = dir.join("node.crt");
     let serial_path = dir.join("ca.srl");
@@ -340,6 +370,24 @@ async fn sign_csr_with_ca(
             "invalid CSR: {}",
             String::from_utf8_lossy(&verify.stderr).trim()
         );
+    }
+
+    // The token is bound to a node_id; the certificate must be too, or a
+    // token for one node could mint a certificate for another.
+    let subject = Command::new("/usr/bin/openssl")
+        .arg("req")
+        .arg("-in")
+        .arg(&csr_path)
+        .arg("-noout")
+        .arg("-subject")
+        .arg("-nameopt")
+        .arg("RFC2253")
+        .output()
+        .await?;
+    let subject = String::from_utf8_lossy(&subject.stdout);
+    let subject = subject.trim().trim_start_matches("subject=").trim();
+    if subject != format!("CN={expected_cn}") {
+        anyhow::bail!("CSR subject must be exactly CN={expected_cn}, got {subject:?}");
     }
 
     let sign = Command::new("/usr/bin/openssl")
@@ -371,11 +419,25 @@ async fn sign_csr_with_ca(
         );
     }
 
-    let signed = tokio::fs::read_to_string(&cert_path).await?;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(signed)
+    Ok(tokio::fs::read_to_string(&cert_path).await?)
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": { "message": message } }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_node_id;
+
+    #[test]
+    fn node_id_charset() {
+        assert!(valid_node_id("node-macbook-01"));
+        assert!(valid_node_id("a.b_c"));
+        assert!(!valid_node_id(""));
+        assert!(!valid_node_id("a/b"));
+        assert!(!valid_node_id("CN=x,O=y"));
+        assert!(!valid_node_id("with space"));
+        assert!(!valid_node_id(&"x".repeat(65)));
+    }
 }

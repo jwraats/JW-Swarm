@@ -3,9 +3,18 @@
   <PropertyGroup>
     <OutputName>JwSwarmNode</OutputName>
     <OutputType>Package</OutputType>
-    <!-- Path to the published tray app, produced by build-msi.ps1 -->
-    <DefineConstants>PublishDir=$(PublishDir)</DefineConstants>
+    <!-- 64-bit package: matches ProgramFiles64Folder and the win-x64 publish -->
+    <InstallerPlatform>x64</InstallerPlatform>
+    <!-- Published tray app and version, both passed in by build-msi.ps1 -->
+    <InstallerPublishDir Condition="'$(InstallerPublishDir)' == ''">$(MSBuildThisFileDirectory)publish</InstallerPublishDir>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
+    <DefineConstants>ProductVersion=$(ProductVersion)</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Named bind path used by !(bindpath.PublishDir) in Package.wxs -->
+    <BindPath Include="$(InstallerPublishDir)" BindName="PublishDir" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="WixToolset.UI.wixext" Version="6.0.2" />

@@ -1,21 +1,26 @@
+use chrono::Timelike;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use chrono::Timelike;
 use tracing::{info, warn};
 
-mod config;
-mod proto;
-mod tunnel;
 mod backend;
+mod config;
 mod enroll;
+mod gpu;
 mod models;
-mod metrics;
+mod proto;
+mod request;
+mod tunnel;
 
-use proto::{Backend, GpuInfo, GpuVendor, Heartbeat, Message, ModelStatus, OsKind, OwnerLimits, Register, ScheduleState, ScheduleStateValue};
+use proto::{
+    Backend, GpuInfo, GpuVendor, Heartbeat, Message, ModelStatus, OsKind, OwnerLimits, Register,
+    ScheduleState, ScheduleStateValue,
+};
 
 struct State {
     config: config::Config,
+    gpu: Option<gpu::GpuInfo>,
 }
 
 /// Tracks in-flight downloads and failed catalog fingerprints so a model is
@@ -48,15 +53,47 @@ async fn main() -> Result<(), anyhow::Error> {
         return Ok(());
     }
 
-    let config = config::Config::load();
+    let config = config::Config::load()?;
     info!(
         "JW Swarm Node v{} (id={})",
         env!("CARGO_PKG_VERSION"),
         config.node_id
     );
 
-    let state = State { config: config.clone() };
-    let bf = Arc::new(backend::BackendManager::new(config.limits.memory_limit_mb));
+    let gpu = gpu::detect();
+    match &gpu {
+        Some(g) => info!(
+            "GPU: {} ({:?}, {} MB)",
+            g.name,
+            g.vendor,
+            g.vram_mb
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        ),
+        None => info!("no GPU detected; inference runs on the CPU"),
+    }
+    let state = State {
+        config: config.clone(),
+        gpu,
+    };
+    let settings = backend::BackendSettings {
+        memory_limit_mb: config.limits.memory_limit_mb,
+        gpu_layers: config.limits.gpu_layers.unwrap_or(u32::MAX),
+        gpu_power_pct: config.limits.gpu_power_pct.clamp(1, 100),
+        max_context: config.limits.max_context,
+    };
+    info!(
+        "limits: memory {} MB, gpu layers {}, gpu power {}%, max context {}",
+        settings.memory_limit_mb,
+        if settings.gpu_layers == u32::MAX {
+            "all".to_string()
+        } else {
+            settings.gpu_layers.to_string()
+        },
+        settings.gpu_power_pct,
+        settings.max_context
+    );
+    let bf = Arc::new(backend::BackendManager::new(settings));
     run(state, bf).await;
     Ok(())
 }
@@ -73,13 +110,22 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
     .run_loop();
 
     send_reg(&handle, &state);
-    let _ = handle.outbound.send(Message::CatalogRequest.to_json().unwrap());
+    let _ = handle
+        .outbound
+        .send(Message::CatalogRequest.to_json().unwrap());
 
     let tracker = Arc::new(Mutex::new(DownloadTracker::default()));
     let mut catalog: HashMap<String, proto::CatalogModel> = HashMap::new();
     let mut connected_rx = handle.connected.clone();
-    let mut awake = is_awake(&state.config.schedule);
+    let mut sched = if is_awake(&state.config.schedule) {
+        ScheduleStateValue::Awake
+    } else {
+        ScheduleStateValue::Asleep
+    };
     let mut hb = tokio::time::interval(Duration::from_secs(30));
+    // Schedule transitions (and the end of a drain) are checked more often
+    // than heartbeats so a node goes to sleep promptly once idle.
+    let mut sched_tick = tokio::time::interval(Duration::from_secs(5));
     // Re-request the catalog periodically while no models are ready, mirroring
     // the macOS catalog poll task.
     let mut repoll = tokio::time::interval(Duration::from_secs(60));
@@ -87,12 +133,15 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
     loop {
         tokio::select! {
             _ = hb.tick() => {
-                let now_awake = is_awake(&state.config.schedule);
-                if now_awake != awake {
-                    awake = now_awake;
-                    send_schedule_state(&handle, &state.config, awake);
+                send_hb(&handle, &state, &bf, sched);
+            }
+            _ = sched_tick.tick() => {
+                let next = next_schedule_state(sched, is_awake(&state.config.schedule), bf.in_flight());
+                if next != sched {
+                    sched = next;
+                    send_schedule_state(&handle, &state.config, sched);
+                    send_hb(&handle, &state, &bf, sched);
                 }
-                send_hb(&handle, &state.config, &bf, awake);
             }
             _ = repoll.tick() => {
                 if *connected_rx.borrow() && bf.ready().is_empty() {
@@ -109,7 +158,7 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
                     info!("tunnel connected; re-registering");
                     send_reg(&handle, &state);
                     let _ = handle.outbound.send(Message::CatalogRequest.to_json().unwrap());
-                    send_hb(&handle, &state.config, &bf, awake);
+                    send_hb(&handle, &state, &bf, sched);
                     send_model_status(&handle.outbound, &state.config.node_id, &bf);
                 }
             }
@@ -130,17 +179,37 @@ async fn run(state: State, bf: Arc<backend::BackendManager>) {
     }
 }
 
+/// Schedule state machine. Leaving the awake window first drains: the node
+/// reports `draining` (the Fleet Manager stops routing to it) until in-flight
+/// requests finish, then `asleep`.
+fn next_schedule_state(
+    current: ScheduleStateValue,
+    window_awake: bool,
+    in_flight: u32,
+) -> ScheduleStateValue {
+    use ScheduleStateValue::*;
+    match (window_awake, current) {
+        (true, _) => Awake,
+        (false, Awake) | (false, Draining) if in_flight > 0 => Draining,
+        (false, _) => Asleep,
+    }
+}
+
 /// Whether the configured awake window currently applies. Empty or unparsable
 /// bounds mean the node is always awake. Windows may wrap midnight.
 fn is_awake(s: &config::Schedule) -> bool {
+    let now = chrono::Local::now();
+    is_awake_at(s, now.hour() * 60 + now.minute())
+}
+
+/// Pure form of [`is_awake`] for a given minute of the day (0..1440).
+fn is_awake_at(s: &config::Schedule, cur: u32) -> bool {
     let (Some(from), Some(until)) = (parse_hhmm(&s.awake_from), parse_hhmm(&s.awake_until)) else {
         return true;
     };
     if from == until {
         return true;
     }
-    let now = chrono::Local::now();
-    let cur = now.hour() * 60 + now.minute();
     if from < until {
         cur >= from && cur < until
     } else {
@@ -159,11 +228,19 @@ fn parse_hhmm(v: &str) -> Option<u32> {
 }
 
 fn send_reg(h: &tunnel::TunnelHandle, s: &State) {
-    let v = det_vendor();
+    // Without a detected GPU the node still registers as NVIDIA so it gets
+    // the GGUF catalog variants; llama.cpp then runs on the CPU.
     let gpu = GpuInfo {
-        vendor: v,
-        name: gpu_name(v),
-        vram_mb: s.config.limits.memory_limit_mb,
+        vendor: s.gpu.as_ref().map_or(GpuVendor::Nvidia, |g| g.vendor),
+        name: s
+            .gpu
+            .as_ref()
+            .map_or_else(|| "CPU".to_string(), |g| g.name.clone()),
+        vram_mb: s
+            .gpu
+            .as_ref()
+            .and_then(|g| g.vram_mb)
+            .unwrap_or(s.config.limits.memory_limit_mb),
     };
     let lim = OwnerLimits {
         gpu_power_pct: s.config.limits.gpu_power_pct,
@@ -183,34 +260,27 @@ fn send_reg(h: &tunnel::TunnelHandle, s: &State) {
 
 fn send_hb(
     h: &tunnel::TunnelHandle,
-    c: &config::Config,
+    s: &State,
     bf: &backend::BackendManager,
-    awake: bool,
+    sched: ScheduleStateValue,
 ) {
-    let mut m = metrics::collect();
+    let c = &s.config;
+    let mut m = gpu::metrics(s.gpu.as_ref().map_or(GpuVendor::Nvidia, |g| g.vendor));
     m.tps = bf.stats().avg_tps;
     m.latency_ms = h.latency_ms().unwrap_or(0.0);
+    m.in_flight = bf.in_flight();
     let _ = h.outbound.send(
         Message::Heartbeat(Heartbeat {
             node_id: c.node_id.clone(),
             metrics: m,
-            schedule_state: if awake {
-                ScheduleStateValue::Awake
-            } else {
-                ScheduleStateValue::Asleep
-            },
+            schedule_state: sched,
         })
         .to_json()
         .unwrap(),
     );
 }
 
-fn send_schedule_state(h: &tunnel::TunnelHandle, c: &config::Config, awake: bool) {
-    let st = if awake {
-        ScheduleStateValue::Awake
-    } else {
-        ScheduleStateValue::Asleep
-    };
+fn send_schedule_state(h: &tunnel::TunnelHandle, c: &config::Config, st: ScheduleStateValue) {
     let _ = h.outbound.send(
         Message::ScheduleState(ScheduleState {
             node_id: c.node_id.clone(),
@@ -257,8 +327,8 @@ async fn handle_msg(
             }
 
             for m in &cr.models {
-                let selected = s.config.selected_models.is_empty()
-                    || s.config.selected_models.contains(&m.id);
+                let selected =
+                    s.config.selected_models.is_empty() || s.config.selected_models.contains(&m.id);
                 if !selected {
                     continue;
                 }
@@ -306,7 +376,7 @@ async fn handle_msg(
                         Ok(dir) => {
                             tracker.lock().unwrap().downloading.remove(&m.id);
                             tracker.lock().unwrap().failed.remove(&m.id);
-                            bf.register(m.id.clone(), dir);
+                            bf.register(m.id.clone(), dir, m.context_length);
                             send_model_status(&out, &node_id, &bf);
                         }
                         Err(e) => {
@@ -324,7 +394,11 @@ async fn handle_msg(
             send_model_status(&h.outbound, &s.config.node_id, bf);
         }
         Message::PromptDispatch(ref pd) => {
-            info!("dispatch {} (loaded={:?})", pd.request_id, bf.loaded_models());
+            info!(
+                "dispatch {} (loaded={:?})",
+                pd.request_id,
+                bf.loaded_models()
+            );
             bf.dispatch(pd, h.outbound.clone());
         }
         Message::Error(ref e) => warn!("srv err {}: {}", e.request_id, e.message),
@@ -335,26 +409,67 @@ async fn handle_msg(
     Ok(())
 }
 
-fn det_vendor() -> GpuVendor {
-    if std::process::Command::new("nvidia-smi").output().is_ok() {
-        return GpuVendor::Nvidia;
-    }
-    if std::process::Command::new("rocminfo").output().is_ok() {
-        return GpuVendor::Amd;
-    }
-    GpuVendor::Nvidia
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn gpu_name(v: GpuVendor) -> String {
-    if v == GpuVendor::Nvidia {
-        std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=name", "--format=csv,noheader,nounits"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "Unknown".into())
-    } else {
-        "GPU".into()
+    fn sched(from: &str, until: &str) -> config::Schedule {
+        config::Schedule {
+            awake_from: from.into(),
+            awake_until: until.into(),
+        }
+    }
+
+    #[test]
+    fn parses_hhmm() {
+        assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm(" 07:30 "), Some(450));
+        assert_eq!(parse_hhmm("23:59"), Some(1439));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("12:60"), None);
+        assert_eq!(parse_hhmm("noon"), None);
+        assert_eq!(parse_hhmm(""), None);
+    }
+
+    #[test]
+    fn empty_or_invalid_schedule_is_always_awake() {
+        for m in [0, 600, 1439] {
+            assert!(is_awake_at(&sched("", ""), m));
+            assert!(is_awake_at(&sched("bad", "07:00"), m));
+            assert!(is_awake_at(&sched("08:00", "08:00"), m));
+        }
+    }
+
+    #[test]
+    fn daytime_window() {
+        let s = sched("09:00", "17:00");
+        assert!(!is_awake_at(&s, 8 * 60 + 59));
+        assert!(is_awake_at(&s, 9 * 60));
+        assert!(is_awake_at(&s, 16 * 60 + 59));
+        assert!(!is_awake_at(&s, 17 * 60));
+    }
+
+    #[test]
+    fn drains_before_sleeping() {
+        use ScheduleStateValue::*;
+        assert_eq!(next_schedule_state(Awake, true, 3), Awake);
+        assert_eq!(next_schedule_state(Awake, false, 2), Draining);
+        assert_eq!(next_schedule_state(Draining, false, 1), Draining);
+        assert_eq!(next_schedule_state(Draining, false, 0), Asleep);
+        assert_eq!(next_schedule_state(Awake, false, 0), Asleep);
+        assert_eq!(next_schedule_state(Asleep, false, 5), Asleep);
+        assert_eq!(next_schedule_state(Asleep, true, 0), Awake);
+        assert_eq!(next_schedule_state(Draining, true, 1), Awake);
+    }
+
+    #[test]
+    fn window_wrapping_midnight() {
+        let s = sched("22:00", "07:00");
+        assert!(is_awake_at(&s, 23 * 60));
+        assert!(is_awake_at(&s, 0));
+        assert!(is_awake_at(&s, 6 * 60 + 59));
+        assert!(!is_awake_at(&s, 7 * 60));
+        assert!(!is_awake_at(&s, 12 * 60));
+        assert!(is_awake_at(&s, 22 * 60));
     }
 }

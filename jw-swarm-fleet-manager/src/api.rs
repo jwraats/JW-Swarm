@@ -10,7 +10,6 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -155,13 +154,21 @@ fn stream_response(
     let rid = request_id.clone();
     let guard = CleanupGuard { state, request_id };
 
-    let sse_stream = UnboundedReceiverStream::new(event_rx)
-        .map(move |ev| {
-            // Hold the guard alive for the lifetime of the stream.
-            let _ = &guard;
-            events_for(ev, &rid, &model, created)
-        })
-        .flat_map(futures::stream::iter);
+    // End the stream right after the terminal event. The registry still holds
+    // the sender until the guard drops, so waiting for the channel to close
+    // would keep the response open forever after `[DONE]`.
+    let sse_stream = futures::stream::unfold(Some(event_rx), |rx| async move {
+        let mut rx = rx?;
+        let ev = rx.recv().await?;
+        let terminal = matches!(ev, RequestEvent::Done(_) | RequestEvent::Error(_));
+        Some((ev, if terminal { None } else { Some(rx) }))
+    })
+    .map(move |ev| {
+        // Hold the guard alive for the lifetime of the stream.
+        let _ = &guard;
+        events_for(ev, &rid, &model, created)
+    })
+    .flat_map(futures::stream::iter);
 
     Sse::new(sse_stream).into_response()
 }
@@ -177,9 +184,9 @@ fn events_for(
         RequestEvent::Chunk(c) => vec![Ok(
             Event::default().data(chunk_json(rid, model, created, &c.delta, None).to_string())
         )],
-        RequestEvent::Done(_) => vec![
+        RequestEvent::Done(d) => vec![
             Ok(Event::default()
-                .data(chunk_json(rid, model, created, "", Some("stop")).to_string())),
+                .data(chunk_json(rid, model, created, "", Some(finish_reason(&d))).to_string())),
             Ok(Event::default().data("[DONE]")),
         ],
         RequestEvent::Error(e) => {
@@ -203,6 +210,7 @@ async fn buffered_response(
     let mut content = String::new();
     let mut usage = json!({ "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 });
     let mut errored: Option<String> = None;
+    let mut finish = "stop".to_string();
 
     while let Some(ev) = event_rx.recv().await {
         match ev {
@@ -213,6 +221,7 @@ async fn buffered_response(
                     "completion_tokens": d.usage.completion_tokens,
                     "total_tokens": d.usage.total_tokens,
                 });
+                finish = finish_reason(&d).to_string();
                 break;
             }
             RequestEvent::Error(e) => {
@@ -237,11 +246,19 @@ async fn buffered_response(
         "choices": [{
             "index": 0,
             "message": { "role": "assistant", "content": content },
-            "finish_reason": "stop",
+            "finish_reason": finish,
         }],
         "usage": usage,
     });
     Json(body).into_response()
+}
+
+/// OpenAI finish reason reported by the node, `stop` when not given.
+fn finish_reason(d: &crate::proto::Done) -> &str {
+    match d.finish_reason.as_deref() {
+        Some("length") => "length",
+        _ => "stop",
+    }
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {

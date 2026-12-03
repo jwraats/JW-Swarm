@@ -1,0 +1,47 @@
+name: End-to-end
+
+# Full run-through on one runner: HAProxy (TLS + mTLS) -> Fleet Manager ->
+# Linux node running real llama.cpp inference on a tiny generated model.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "jw-swarm-fleet-manager/**"
+      - "jw-swarm-nodes/linux/**"
+      - "deploy/**"
+      - "proto/**"
+      - ".github/workflows/e2e.yml"
+  pull_request:
+    paths:
+      - "jw-swarm-fleet-manager/**"
+      - "jw-swarm-nodes/linux/**"
+      - "deploy/**"
+      - "proto/**"
+      - ".github/workflows/e2e.yml"
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    name: HAProxy + Fleet Manager + Linux node
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            jw-swarm-fleet-manager
+            jw-swarm-nodes/linux
+      - name: Install HAProxy and gguf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y haproxy
+          pip install gguf numpy
+      - name: Build Fleet Manager
+        working-directory: jw-swarm-fleet-manager
+        run: cargo build
+      - name: Build Linux node
+        working-directory: jw-swarm-nodes/linux
+        run: cargo build
+      - name: Run end-to-end
+        run: deploy/e2e/run-local.sh "$RUNNER_TEMP/e2e"

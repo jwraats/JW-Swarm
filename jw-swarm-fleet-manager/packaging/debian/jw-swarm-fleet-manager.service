@@ -12,6 +12,8 @@ Environment=JW_BIND=127.0.0.1:8080
 Environment=JW_CATALOG=/etc/jw-swarm/models.toml
 Environment=JW_DB=/var/lib/jw-swarm/fleet.db
 Environment=RUST_LOG=info
+# Secrets and site settings; see deploy/fleet-manager.env.example.
+EnvironmentFile=-/etc/jw-swarm/fleet-manager.env
 ExecStart=/usr/bin/jw-swarm-fleet-manager
 Restart=on-failure
 RestartSec=3
@@ -19,6 +21,10 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

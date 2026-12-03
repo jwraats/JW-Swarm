@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::proto::{CatalogResponse, Message};
 use crate::registry::RequestEvent;
@@ -28,8 +29,18 @@ pub(crate) struct Session {
 pub async fn node_connect(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    headers: HeaderMap,
+) -> Response {
+    // When the TLS terminator passes the verified client-certificate identity,
+    // require it before upgrading.
+    let identity = match state.auth.node_identity(&headers) {
+        Ok(v) => v,
+        Err(()) => {
+            warn!("rejected node tunnel without a verified identity header");
+            return (StatusCode::FORBIDDEN, "client certificate required").into_response();
+        }
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, identity))
 }
 
 fn unix_now_ms() -> f64 {
@@ -39,7 +50,7 @@ fn unix_now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, identity: Option<String>) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
@@ -81,6 +92,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             }
         };
 
+        if let Err(reason) = check_identity(identity.as_deref(), session.as_ref(), &msg) {
+            warn!("closing node tunnel: {reason}");
+            break;
+        }
+        if session.is_none() && !matches!(msg, Message::Register(_)) {
+            debug!("dropping message received before Register");
+            continue;
+        }
+        let msg = bind_to_session(session.as_ref(), msg);
         handle_message(&state, &tx, &mut session, msg).await;
     }
 
@@ -98,6 +118,67 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     drop(tx);
     let _ = writer.await;
+}
+
+/// Enforce node identity on a tunnel:
+/// - `Register` must carry a well-formed node_id, equal to the verified
+///   certificate identity when one is provided, and may not switch identities
+///   mid-connection.
+/// - Every other message requires a prior `Register`. Nodes may flush
+///   messages queued while offline before re-registering, so those are
+///   dropped rather than treated as an attack.
+fn check_identity(
+    identity: Option<&str>,
+    session: Option<&Session>,
+    msg: &Message,
+) -> Result<(), String> {
+    match msg {
+        Message::Register(reg) => {
+            if !crate::enrollment::valid_node_id(&reg.node_id) {
+                return Err(format!("invalid node_id {:?}", reg.node_id));
+            }
+            if let Some(cn) = identity
+                && cn != reg.node_id
+            {
+                return Err(format!(
+                    "node_id {:?} does not match client certificate {:?}",
+                    reg.node_id, cn
+                ));
+            }
+            if let Some(s) = session
+                && s.node_id != reg.node_id
+            {
+                return Err(format!(
+                    "node tried to re-register as {:?} (was {:?})",
+                    reg.node_id, s.node_id
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Force the node_id in node-reported state to the registered identity so a
+/// node can never update another node's metrics, models or schedule.
+fn bind_to_session(session: Option<&Session>, msg: Message) -> Message {
+    let Some(s) = session else { return msg };
+    let id = s.node_id.clone();
+    match msg {
+        Message::Heartbeat(mut hb) => {
+            hb.node_id = id;
+            Message::Heartbeat(hb)
+        }
+        Message::ModelStatus(mut ms) => {
+            ms.node_id = id;
+            Message::ModelStatus(ms)
+        }
+        Message::ScheduleState(mut ss) => {
+            ss.node_id = id;
+            Message::ScheduleState(ss)
+        }
+        other => other,
+    }
 }
 
 async fn handle_message(
