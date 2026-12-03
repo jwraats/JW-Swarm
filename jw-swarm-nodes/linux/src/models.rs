@@ -32,7 +32,6 @@ pub async fn download_model(
     let _ = std::fs::remove_file(&pp);
 
     let resp = reqwest::Client::builder()
-        .tls_built_in_root_certs(true)
         .build()?
         .get(&m.download_url)
         .send()
@@ -70,7 +69,7 @@ pub async fn download_model(
         return Err(e.into());
     }
 
-    let hash = format!("{:x}", hasher.finalize());
+    let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if hash.to_lowercase() != m.sha256.to_lowercase() {
         std::fs::remove_file(&pp).ok();
         return Err(anyhow::anyhow!(

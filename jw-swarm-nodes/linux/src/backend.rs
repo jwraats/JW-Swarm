@@ -15,7 +15,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -334,10 +334,10 @@ fn generate(
 
     let started = Instant::now();
 
-    let tokens = item
-        .model
-        .str_to_token(&prompt, AddBos::Always)
-        .map_err(|e| anyhow::anyhow!("Failed to tokenize input: {e}"))?;
+    let vocab = item.model.vocab();
+    // add_special = true mirrors the old `AddBos::Always`; special tokens in the
+    // prompt text are kept as plain text (parse_special = false).
+    let tokens = vocab.tokenize(prompt.as_bytes(), true, false);
     if tokens.is_empty() {
         anyhow::bail!("Failed to tokenize input");
     }
@@ -367,21 +367,23 @@ fn generate(
     for index in 0..max_tokens {
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
         sampler.accept(token);
-        if item.model.is_eog_token(token) {
+        if vocab.is_eog(token) {
             break;
         }
 
-        if let Ok(piece) = item.model.token_to_piece(token, &mut decoder, false, None) {
-            if !piece.is_empty() {
-                let _ = send.send(
-                    Message::TokenChunk(TokenChunk {
-                        request_id: pd.request_id.clone(),
-                        delta: piece,
-                        index: index as u32,
-                    })
-                    .to_json()?,
-                );
-            }
+        let bytes = vocab.token_to_piece(token, false, None);
+        let cap = decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 4);
+        let mut piece = String::with_capacity(cap);
+        let _ = decoder.decode_to_string(&bytes, &mut piece, false);
+        if !piece.is_empty() {
+            let _ = send.send(
+                Message::TokenChunk(TokenChunk {
+                    request_id: pd.request_id.clone(),
+                    delta: piece,
+                    index: index as u32,
+                })
+                .to_json()?,
+            );
         }
         completion_tokens += 1;
 

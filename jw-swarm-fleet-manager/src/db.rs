@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use ::time::OffsetDateTime;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 
 use crate::proto::{GpuVendor, OsKind, Register, Usage};
 

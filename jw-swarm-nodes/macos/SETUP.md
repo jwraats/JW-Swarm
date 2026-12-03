@@ -21,7 +21,7 @@ jw-swarm-nodes/macos/
 
 ## Prerequisites
 
-- macOS 13+ on **Apple Silicon** (M1 or newer).
+- macOS 13.3+ on **Apple Silicon** (M1 or newer).
 - Xcode 15+ with command-line tools (`xcode-select --install`).
 - Network egress to the Fleet Manager on port 443.
 

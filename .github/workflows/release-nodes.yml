@@ -21,7 +21,7 @@ jobs:
       run:
         working-directory: jw-swarm-nodes/linux
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -31,7 +31,7 @@ jobs:
       - name: Build .deb
         run: cargo deb
       - name: Upload .deb artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: jw-swarm-node-deb
           path: jw-swarm-nodes/linux/target/debian/*.deb
@@ -41,7 +41,7 @@ jobs:
     name: macOS node (.dmg/.pkg)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Check for project
         id: check
         run: |
@@ -62,7 +62,7 @@ jobs:
           fi
       - name: Upload macOS package
         if: steps.check.outputs.present == 'true'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: jw-swarm-node-macos
           path: jw-swarm-nodes/macos/build/**/*.{dmg,pkg,app}
@@ -73,7 +73,7 @@ jobs:
     name: Windows node (.msi)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Check for project
         id: check
         shell: pwsh
@@ -86,16 +86,16 @@ jobs:
           }
       - name: Setup .NET
         if: steps.check.outputs.present == 'true'
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "9.0.x"
+          dotnet-version: "10.0.x"
       - name: Build & package (.msi)
         if: steps.check.outputs.present == 'true'
         working-directory: jw-swarm-nodes/windows
         run: dotnet build -c Release
       - name: Upload Windows package
         if: steps.check.outputs.present == 'true'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: jw-swarm-node-windows
           path: jw-swarm-nodes/windows/**/bin/Release/**/*.{msi,exe}
@@ -108,10 +108,10 @@ jobs:
     needs: [linux, macos, windows]
     if: startsWith(github.ref, 'refs/tags/')
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/**/*

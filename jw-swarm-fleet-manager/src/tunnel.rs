@@ -6,8 +6,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -160,7 +160,7 @@ async fn handle_message(
                 .registry
                 .update_metrics(&hb.node_id, hb.metrics.clone(), hb.schedule_state);
 
-            if let Some(ref mut s) = session {
+            if let Some(s) = session {
                 if s.node_id != hb.node_id {
                     return;
                 }
@@ -180,14 +180,19 @@ async fn handle_message(
                         }
                         let node_id = s.node_id.clone();
                         let source = format!("hb_{:.0}", now);
-                        if let Err(e) = state
+                        match state
                             .db
                             .credit_points(&node_id, "capacity", pts, &source)
                             .await
                         {
-                            warn!("failed to credit capacity points: {e}");
-                        } else {
-                            info!("capacity +{pts:.1}pts for {node_id} ({delta_sec:.1}s awake)");
+                            Err(e) => {
+                                warn!("failed to credit capacity points: {e}");
+                            }
+                            _ => {
+                                info!(
+                                    "capacity +{pts:.1}pts for {node_id} ({delta_sec:.1}s awake)"
+                                );
+                            }
                         }
                     }
                 }

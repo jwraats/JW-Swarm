@@ -1,6 +1,6 @@
 # JW Swarm Node — Windows Setup
 
-The Windows node is a **system-tray app** written in C# / .NET 8. It connects
+The Windows node is a **system-tray app** written in C# / .NET 10. It connects
 outbound to the Fleet Manager over **WSS + mTLS**, downloads and verifies model
 artifacts (GGUF), and serves real inference through an embedded **llama.cpp**
 backend ([LLamaSharp](https://github.com/SciSharp/LLamaSharp) with the CPU
@@ -9,7 +9,7 @@ and the top-level [DESIGN](../../DESIGN.md).
 
 > Status: Phase 5 (P5) in [DESIGN.md](../../DESIGN.md#11-implementation-phases).
 > The cross-platform node logic (`JwSwarmNode.Core`) is implemented and builds on
-> any OS; the tray head (`JwSwarmNode.App`) targets `net8.0-windows` and the MSI
+> any OS; the tray head (`JwSwarmNode.App`) targets `net10.0-windows` and the MSI
 > is built on Windows by CI.
 
 ## Solution layout
@@ -18,11 +18,11 @@ and the top-level [DESIGN](../../DESIGN.md).
 jw-swarm-nodes/windows/
   JwSwarmNode.sln
   src/
-    JwSwarmNode.Core/        # net8.0 — protocol, tunnel, config, downloader,
+    JwSwarmNode.Core/        # net10.0 — protocol, tunnel, config, downloader,
                              #          backend, metrics, enrollment, coordinator
-    JwSwarmNode.App/         # net8.0-windows — WinForms system-tray head
+    JwSwarmNode.App/         # net10.0-windows — WinForms system-tray head
   packaging/
-    Package.wxs              # WiX v5 installer definition
+    Package.wxs              # WiX v6 installer definition
     JwSwarmNode.Installer.wixproj
     build-msi.ps1            # publish + build MSI (run on Windows)
 ```
@@ -37,8 +37,8 @@ Linux and macOS nodes.
 - Inference runs on CPU via the bundled `LLamaSharp.Backend.Cpu` native
   binaries; for GPU acceleration swap in `LLamaSharp.Backend.Cuda12` (NVIDIA)
   or a ROCm/Vulkan backend package.
-- .NET 8 SDK to build from source.
-- WiX Toolset v5 (`dotnet tool install --global wix`) to build the MSI.
+- .NET 10 SDK to build from source.
+- WiX Toolset v6 (`dotnet tool install --global wix`) to build the MSI.
 - Network egress to the Fleet Manager host on port 443.
 
 ## Install

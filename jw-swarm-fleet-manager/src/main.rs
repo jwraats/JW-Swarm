@@ -14,8 +14,8 @@ mod tunnel;
 
 use std::net::SocketAddr;
 
-use axum::routing::{delete, get, post};
 use axum::Router;
+use axum::routing::{delete, get, post};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 

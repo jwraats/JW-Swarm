@@ -3,9 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "JWSwarmNode",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS("13.3")],
     dependencies: [
-        .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "2.9453.0")),
+        .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "3.1.0")),
     ],
     targets: [
         .executableTarget(
