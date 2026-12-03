@@ -27,7 +27,7 @@ trap cleanup EXIT
 export no_proxy='*' NO_PROXY='*'
 
 # --- model + model server -------------------------------------------------
-python3 -I "$REPO/deploy/e2e/make-tiny-gguf.py" "$W/tiny.gguf"
+python3 "$REPO/deploy/e2e/make-tiny-gguf.py" "$W/tiny.gguf"
 SHA=$(sha256sum tiny.gguf | cut -d' ' -f1)
 SIZE=$(stat -c %s tiny.gguf)
 python3 -m http.server 9000 --bind 127.0.0.1 >http.log 2>&1 & PIDS+=($!)
