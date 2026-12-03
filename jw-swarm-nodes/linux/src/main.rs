@@ -30,6 +30,10 @@ struct DownloadTracker {
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
+    // reqwest is built without a bundled crypto provider; use aws-lc-rs (rustls' default, with post-quantum key exchange) process-wide
+    // so HTTP (enrollment, model downloads) and the tunnel share one TLS backend.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

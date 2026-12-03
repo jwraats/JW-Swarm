@@ -3,7 +3,7 @@
     Publishes the JW Swarm Node tray app and builds the MSI installer.
 
 .DESCRIPTION
-    Must run on Windows with the .NET 8 SDK and WiX Toolset v5
+    Must run on Windows with the .NET 10 SDK and WiX Toolset v6
     (dotnet tool install --global wix) available. Produces:
       packaging/bin/JwSwarmNode.msi
 

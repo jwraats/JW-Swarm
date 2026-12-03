@@ -1,7 +1,7 @@
 [package]
 name = "jw-swarm-fleet-manager"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "JW Swarm Fleet Manager — orchestrator for the distributed inference fleet"
 license = "MIT"
 
@@ -22,9 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "2"
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "macros"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

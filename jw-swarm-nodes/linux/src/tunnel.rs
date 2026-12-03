@@ -4,6 +4,8 @@ use tokio::sync::{mpsc, watch};
 use tungstenite::protocol::Message as WsMessage;
 use tracing::{info, warn};
 use futures::{SinkExt, StreamExt};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Interval between WebSocket keepalive pings, mirroring the macOS tunnel.
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
@@ -178,7 +180,7 @@ impl Tunnel {
 
 fn build_connector(node_cert: &str, ca_cert: &str) -> Option<tokio_tungstenite::Connector> {
     let root_store = load_root_store(ca_cert)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let config_builder = match rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -195,7 +197,7 @@ fn build_connector(node_cert: &str, ca_cert: &str) -> Option<tokio_tungstenite::
     let cfg = if !node_cert.is_empty() {
         match std::fs::read(node_cert) {
             Ok(data) => {
-                let chain: Vec<_> = rustls_pemfile::certs(&mut std::io::Cursor::new(&data))
+                let chain: Vec<_> = CertificateDer::pem_slice_iter(&data)
                     .filter_map(|c| c.ok())
                     .collect();
                 if chain.is_empty() {
@@ -203,9 +205,9 @@ fn build_connector(node_cert: &str, ca_cert: &str) -> Option<tokio_tungstenite::
                     return None;
                 }
 
-                let key = match rustls_pemfile::private_key(&mut std::io::Cursor::new(&data)) {
-                    Ok(Some(k)) => k,
-                    Ok(None) => {
+                let key = match PrivateKeyDer::from_pem_slice(&data) {
+                    Ok(k) => k,
+                    Err(rustls::pki_types::pem::Error::NoItemsFound) => {
                         warn!("no private key in {}", node_cert);
                         return None;
                     }
@@ -241,13 +243,10 @@ fn load_root_store(ca_cert: &str) -> Option<Arc<rustls::RootCertStore>> {
     if !ca_cert.is_empty() {
         match std::fs::read(ca_cert) {
             Ok(data) => {
-                let mut cursor = std::io::Cursor::new(&data);
                 let mut count = 0u32;
-                loop {
-                    match rustls_pemfile::certs(&mut cursor).next() {
-                        Some(Ok(cert)) => { let _ = store.add(cert); count += 1; }
-                        Some(Err(_)) | None => break,
-                    }
+                for cert in CertificateDer::pem_slice_iter(&data).map_while(Result::ok) {
+                    let _ = store.add(cert);
+                    count += 1;
                 }
                 if count == 0 {
                     warn!("no certs in {}", ca_cert);
