@@ -3,6 +3,8 @@
   <PropertyGroup>
     <OutputName>JwSwarmNode</OutputName>
     <OutputType>Package</OutputType>
+    <!-- 64-bit package: matches ProgramFiles64Folder and the win-x64 publish -->
+    <InstallerPlatform>x64</InstallerPlatform>
     <!-- Published tray app and version, both passed in by build-msi.ps1 -->
     <InstallerPublishDir Condition="'$(InstallerPublishDir)' == ''">$(MSBuildThisFileDirectory)publish</InstallerPublishDir>
     <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
