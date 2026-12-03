@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::proto::{CatalogResponse, Message};
 use crate::registry::RequestEvent;
@@ -96,6 +96,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, identity: Option<Stri
             warn!("closing node tunnel: {reason}");
             break;
         }
+        if session.is_none() && !matches!(msg, Message::Register(_)) {
+            debug!("dropping message received before Register");
+            continue;
+        }
         let msg = bind_to_session(session.as_ref(), msg);
         handle_message(&state, &tx, &mut session, msg).await;
     }
@@ -120,7 +124,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, identity: Option<Stri
 /// - `Register` must carry a well-formed node_id, equal to the verified
 ///   certificate identity when one is provided, and may not switch identities
 ///   mid-connection.
-/// - Every other message requires a prior `Register`.
+/// - Every other message requires a prior `Register`. Nodes may flush
+///   messages queued while offline before re-registering, so those are
+///   dropped rather than treated as an attack.
 fn check_identity(
     identity: Option<&str>,
     session: Option<&Session>,
@@ -149,7 +155,6 @@ fn check_identity(
             }
             Ok(())
         }
-        _ if session.is_none() => Err("message before Register".into()),
         _ => Ok(()),
     }
 }
